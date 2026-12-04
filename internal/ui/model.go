@@ -3674,12 +3674,8 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 		case "k", "up", "alt+k", "alt+up":
 			m.confirmDocAction = false
 			m.pendingDocMsg = nil
-			if len(m.activeMsgs) > 0 {
-				if m.selectedMsgIdx > 0 {
-					m.selectedMsgIdx--
-				} else {
-					m.selectedMsgIdx = len(m.activeMsgs) - 1
-				}
+			if len(m.activeMsgs) > 0 && m.selectedMsgIdx > 0 {
+				m.selectedMsgIdx--
 				m.scrollToMessage(m.selectedMsgIdx)
 				m.syncSelectedMediaIdx()
 				m.previewStatus = fmt.Sprintf("Message %d/%d", m.selectedMsgIdx+1, len(m.activeMsgs))
@@ -3689,12 +3685,8 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 		case "j", "down", "alt+j", "alt+down":
 			m.confirmDocAction = false
 			m.pendingDocMsg = nil
-			if len(m.activeMsgs) > 0 {
-				if m.selectedMsgIdx < len(m.activeMsgs)-1 {
-					m.selectedMsgIdx++
-				} else {
-					m.selectedMsgIdx = 0
-				}
+			if m.selectedMsgIdx < len(m.activeMsgs)-1 {
+				m.selectedMsgIdx++
 				m.scrollToMessage(m.selectedMsgIdx)
 				m.syncSelectedMediaIdx()
 				m.previewStatus = fmt.Sprintf("Message %d/%d", m.selectedMsgIdx+1, len(m.activeMsgs))

@@ -2837,6 +2837,10 @@ func TestChatMessageHoverNavigationAndActions(t *testing.T) {
 	if model.input.Focused() {
 		t.Errorf("Expected text input to blur when hovering message")
 	}
+	model.updateChat(tea.KeyMsg{Type: tea.KeyDown})
+	if model.selectedMsgIdx != 2 {
+		t.Errorf("Expected Down on the newest message to stay at index 2, got %d", model.selectedMsgIdx)
+	}
 
 	// 5. 'k' moves up to msg1 (Image media)
 	model.updateChat(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
@@ -2854,6 +2858,10 @@ func TestChatMessageHoverNavigationAndActions(t *testing.T) {
 	model.updateChat(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
 	if model.selectedMsgIdx != 0 {
 		t.Errorf("Expected selectedMsgIdx to be 0 after 'k', got %d", model.selectedMsgIdx)
+	}
+	model.updateChat(tea.KeyMsg{Type: tea.KeyUp})
+	if model.selectedMsgIdx != 0 {
+		t.Errorf("Expected Up on the oldest message to stay at index 0, got %d", model.selectedMsgIdx)
 	}
 
 	// 8. Press 'p' on non-media message (msg0) should not preview
