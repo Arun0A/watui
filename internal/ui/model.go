@@ -2172,7 +2172,9 @@ func (m *Model) rebuildUnreadChats(msgs []domain.Message) {
 func (m *Model) appendIncomingChatMessage(msg domain.Message) {
 	start := len(m.activeMsgs)
 	m.activeMsgs = append(m.activeMsgs, msg)
-	if start > 0 && (m.chatScrollOffset > 0 || m.selectedMsgIdx >= 0) {
+	if m.selectedMsgIdx < 0 {
+		m.chatScrollOffset = 0
+	} else if start > 0 {
 		// The offset is measured from the end of the rendered transcript.
 		m.chatScrollOffset += len(m.renderChatMessageLines(m.contentWidth(), start))
 	}

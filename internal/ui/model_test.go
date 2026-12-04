@@ -605,7 +605,7 @@ func TestChatViewportAndScrolling(t *testing.T) {
 	}
 }
 
-func TestIncomingMessagesPreserveChatViewport(t *testing.T) {
+func TestIncomingMessageChatViewport(t *testing.T) {
 	altJ := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}, Alt: true}
 	altK := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}, Alt: true}
 	for _, tt := range []struct {
@@ -615,7 +615,8 @@ func TestIncomingMessagesPreserveChatViewport(t *testing.T) {
 		follow bool
 	}{
 		{name: "follow at bottom", follow: true},
-		{name: "scrollback", keys: []tea.KeyMsg{{Type: tea.KeyPgUp}}},
+		{name: "follow while scrolled up", keys: []tea.KeyMsg{{Type: tea.KeyPgUp}}, follow: true},
+		{name: "follow after leaving navigation", keys: []tea.KeyMsg{altJ, {Type: tea.KeyEsc}}, follow: true},
 		{name: "navigating older messages", keys: []tea.KeyMsg{altJ}},
 		{name: "navigating at bottom in hidden chat", keys: []tea.KeyMsg{altK}, hidden: true},
 	} {
