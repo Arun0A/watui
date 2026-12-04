@@ -2169,6 +2169,15 @@ func (m *Model) rebuildUnreadChats(msgs []domain.Message) {
 	m.sortChatOrderLocked()
 }
 
+func (m *Model) appendIncomingChatMessage(msg domain.Message) {
+	start := len(m.activeMsgs)
+	m.activeMsgs = append(m.activeMsgs, msg)
+	if start > 0 && (m.chatScrollOffset > 0 || m.selectedMsgIdx >= 0) {
+		// The offset is measured from the end of the rendered transcript.
+		m.chatScrollOffset += len(m.renderChatMessageLines(m.contentWidth(), start))
+	}
+}
+
 func (m *Model) handleIncomingMessage(msg domain.Message) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2199,8 +2208,7 @@ func (m *Model) handleIncomingMessage(msg domain.Message) {
 	// 1. Check if hidden
 	if m.isHidden(msg.ChatID, msg.ChatName, msg.SenderName) {
 		if m.view == ViewChat && isForActiveChat {
-			m.activeMsgs = append(m.activeMsgs, msg)
-			m.chatScrollOffset = 0
+			m.appendIncomingChatMessage(msg)
 			go func() {
 				_ = m.adapter.MarkRead(m.ctx, msg.ChatID, msg.Sender, []string{msg.ID})
 			}()
@@ -2280,8 +2288,7 @@ func (m *Model) handleIncomingMessage(msg domain.Message) {
 			}
 		}
 		if !foundInActive {
-			m.activeMsgs = append(m.activeMsgs, msg)
-			m.chatScrollOffset = 0
+			m.appendIncomingChatMessage(msg)
 		}
 		go func() {
 			_ = m.adapter.MarkRead(m.ctx, msg.ChatID, msg.Sender, []string{msg.ID})
@@ -5025,6 +5032,221 @@ func (m *Model) renderUnreadListView() []string {
 	return lines
 }
 
+func (m *Model) renderChatMessageLines(cw, start int) []string {
+	if len(m.activeMsgs) == 0 {
+		return []string{m.styles.Status.Render("  (No messages in this session yet. Type below to send.)")}
+	}
+
+	wrapStyle := lipgloss.NewStyle().Width(max(20, cw-6))
+	hideReactions := m.cfg.IsReactionsDisabled()
+	var msgLines []string
+	var mediaIndices []int
+	var lastDayKey string
+	if start > 0 {
+		// The previous last message gains a separator when a message is appended.
+		if !hideReactions || m.activeMsgs[start-1].Type != domain.MessageTypeReaction {
+			msgLines = append(msgLines, "")
+		}
+		for i := start - 1; i >= 0; i-- {
+			msg := m.activeMsgs[i]
+			if hideReactions && msg.Type == domain.MessageTypeReaction {
+				continue
+			}
+			if !msg.Timestamp.IsZero() {
+				lastDayKey = msg.Timestamp.Local().Format("2006-01-02")
+				break
+			}
+		}
+	}
+	for i := start; i < len(m.activeMsgs); i++ {
+		msg := m.activeMsgs[i]
+		if hideReactions && msg.Type == domain.MessageTypeReaction {
+			continue
+		}
+
+		if !msg.Timestamp.IsZero() {
+			dayKey := msg.Timestamp.Local().Format("2006-01-02")
+			if dayKey != lastDayKey {
+				lastDayKey = dayKey
+				if len(msgLines) > 0 && msgLines[len(msgLines)-1] != "" {
+					msgLines = append(msgLines, "")
+				}
+				msgLines = append(msgLines, m.renderDateDivider(msg.Timestamp, cw))
+				msgLines = append(msgLines, "")
+			}
+		}
+
+		timeStr := ""
+		if !msg.Timestamp.IsZero() {
+			timeStr = msg.Timestamp.Format("15:04")
+		}
+		var header string
+		mediaBadge := ""
+		isHovered := (i == m.selectedMsgIdx)
+
+		if msg.IsMedia() {
+			if mediaIndices == nil {
+				mediaIndices = m.getChatMediaIndices()
+			}
+			pos := -1
+			for mIdx, origIdx := range mediaIndices {
+				if origIdx == i {
+					pos = mIdx
+					break
+				}
+			}
+			if pos != -1 {
+				if len(mediaIndices) > 1 {
+					if pos == m.selectedMediaIdx {
+						mediaBadge = " " + m.styles.MediaBadgeSelected.Render(fmt.Sprintf(" ▶ [%d/%d] ", pos+1, len(mediaIndices)))
+					} else {
+						mediaBadge = " " + m.styles.Status.Render(fmt.Sprintf("[%d/%d]", pos+1, len(mediaIndices)))
+					}
+				} else {
+					if pos == m.selectedMediaIdx {
+						mediaBadge = " " + m.styles.MediaBadgeSelected.Render(" ▶ MEDIA ")
+					}
+				}
+			}
+		}
+
+		cursorPrefix := "  "
+		if isHovered {
+			cursorPrefix = m.styles.CursorPrefix.Render("▸ ")
+		}
+
+		isSelected := m.isMsgMultiSelected(msg.ID)
+		selectPrefix := ""
+		if isSelected {
+			selectPrefix = m.styles.SelectPrefix.Render("[✓] ")
+		}
+
+		if msg.IsFromMe {
+			header = fmt.Sprintf("%s%s%s %s%s",
+				cursorPrefix,
+				selectPrefix,
+				m.styles.MsgYouHeader.Render("You"),
+				m.styles.Status.Render(timeStr),
+				mediaBadge,
+			)
+		} else {
+			sender := m.resolveMsgSenderName(msg)
+			if sender == "" {
+				sender = "Them"
+			}
+			header = fmt.Sprintf("%s%s%s %s%s",
+				cursorPrefix,
+				selectPrefix,
+				m.styles.SelectedTitle.Render(sender),
+				m.styles.Status.Render(timeStr),
+				mediaBadge,
+			)
+		}
+		msgLines = append(msgLines, header)
+
+		bodyPrefix := "    "
+		if isHovered {
+			bodyPrefix = "  " + m.styles.BodyPrefixCursor.Render("┃ ")
+		} else if isSelected {
+			bodyPrefix = "  " + m.styles.BodyPrefixSelect.Render("┃ ")
+		}
+
+		if msg.QuotedText != "" || msg.QuotedID != "" || msg.IsRevoke {
+			quoteContent := msg.QuotedText
+			quoteSender := msg.QuotedSender
+			if quoteContent == "" {
+				// 1. Try to find the quoted message in activeMsgs or chatMessages
+				for _, prev := range m.activeMsgs {
+					if prev.ID == msg.QuotedID && prev.Body != "" {
+						quoteContent = prev.Body
+						if quoteSender == "" {
+							quoteSender = m.resolveMsgSenderName(prev)
+						}
+						break
+					}
+				}
+				if quoteContent == "" {
+					if chat, ok := m.unreadChats[m.activeChatID]; ok && chat != nil {
+						for _, prev := range chat.Messages {
+							if prev.ID == msg.QuotedID && prev.Body != "" {
+								quoteContent = prev.Body
+								if quoteSender == "" {
+									quoteSender = m.resolveMsgSenderName(prev)
+								}
+								break
+							}
+						}
+					}
+				}
+			}
+			if quoteSender != "" && !isRealChatName(quoteSender, "") {
+				if resolved := m.resolveSenderNameByID(quoteSender); resolved != "" && isRealChatName(resolved, "") {
+					quoteSender = resolved
+				}
+			}
+			if quoteContent == "" {
+				if quoteSender != "" {
+					if msg.IsRevoke {
+						quoteContent = ""
+					} else if msg.IsEdit {
+						quoteContent = quoteSender
+					} else if msg.Type == domain.MessageTypeReaction {
+						quoteContent = "Reacted to " + quoteSender
+					} else {
+						quoteContent = "Replying to " + quoteSender
+					}
+				} else {
+					if msg.IsRevoke {
+						quoteContent = ""
+					} else if msg.IsEdit {
+						quoteContent = "message"
+					} else if msg.Type == domain.MessageTypeReaction {
+						quoteContent = "[Reacted to message]"
+					} else {
+						quoteContent = "[Replying to message]"
+					}
+				}
+			} else if quoteSender != "" && !strings.HasPrefix(quoteContent, quoteSender+":") && !strings.HasPrefix(quoteContent, "Replying to ") && !strings.HasPrefix(quoteContent, "Reacted to ") {
+				if !msg.IsRevoke {
+					quoteContent = quoteSender + ": " + quoteContent
+				}
+			}
+
+			quotePreview := strings.ReplaceAll(m.formatMentions(quoteContent), "\n", " ")
+			maxQuoteW := max(15, cw-12)
+			if len(quotePreview) > maxQuoteW {
+				quotePreview = quotePreview[:maxQuoteW-3] + "..."
+			}
+			var quoteLine string
+			if msg.IsRevoke {
+				revokeTag := m.styles.RevokeTag.Render("[Deleted for everyone]")
+				if quoteContent != "" && quoteContent != msg.Body {
+					cleanText := strings.TrimPrefix(quotePreview, "[Deleted for everyone] ")
+					quoteLine = m.styles.QuoteLinePrefix.Render("┌─ ") + revokeTag + " " + m.styles.QuoteLineClean.Render(cleanText)
+				} else {
+					quoteLine = m.styles.QuoteLinePrefix.Render("┌─ ") + revokeTag
+				}
+			} else if msg.IsEdit {
+				cleanText := strings.TrimPrefix(quotePreview, "[EDIT] ")
+				editTag := m.styles.EditTag.Render("[EDIT] ")
+				quoteLine = m.styles.QuoteLinePrefix.Render("┌─ ") + editTag + m.styles.QuoteLineClean.Render(cleanText)
+			} else {
+				quoteLine = m.styles.QuoteLineClean.Render("┌─ " + quotePreview)
+			}
+			msgLines = append(msgLines, bodyPrefix+quoteLine)
+		}
+
+		wrapped := wrapStyle.Render(m.styleMentionsForDisplay(msg.Body))
+		for _, wl := range strings.Split(wrapped, "\n") {
+			msgLines = append(msgLines, bodyPrefix+wl)
+		}
+		if i < len(m.activeMsgs)-1 {
+			msgLines = append(msgLines, "")
+		}
+	}
+	return msgLines
+}
+
 func (m *Model) renderChatView() []string {
 	cw := m.contentWidth()
 	var lines []string
@@ -5099,198 +5321,7 @@ func (m *Model) renderChatView() []string {
 		return lines
 	}
 
-	var msgLines []string
-	if len(m.activeMsgs) == 0 {
-		msgLines = append(msgLines, m.styles.Status.Render("  (No messages in this session yet. Type below to send.)"))
-	} else {
-		msgWrapWidth := max(20, cw-6)
-		wrapStyle := lipgloss.NewStyle().Width(msgWrapWidth)
-
-		mediaIndices := m.getChatMediaIndices()
-		var lastDayKey string
-		for i, msg := range m.activeMsgs {
-			if m.cfg.IsReactionsDisabled() && msg.Type == domain.MessageTypeReaction {
-				continue
-			}
-
-			if !msg.Timestamp.IsZero() {
-				dayKey := msg.Timestamp.Local().Format("2006-01-02")
-				if dayKey != lastDayKey {
-					lastDayKey = dayKey
-					if len(msgLines) > 0 && msgLines[len(msgLines)-1] != "" {
-						msgLines = append(msgLines, "")
-					}
-					msgLines = append(msgLines, m.renderDateDivider(msg.Timestamp, cw))
-					msgLines = append(msgLines, "")
-				}
-			}
-
-			timeStr := ""
-			if !msg.Timestamp.IsZero() {
-				timeStr = msg.Timestamp.Format("15:04")
-			}
-			var header string
-			mediaBadge := ""
-			isHovered := (i == m.selectedMsgIdx)
-
-			if msg.IsMedia() {
-				pos := -1
-				for mIdx, origIdx := range mediaIndices {
-					if origIdx == i {
-						pos = mIdx
-						break
-					}
-				}
-				if pos != -1 {
-					if len(mediaIndices) > 1 {
-						if pos == m.selectedMediaIdx {
-							mediaBadge = " " + m.styles.MediaBadgeSelected.Render(fmt.Sprintf(" ▶ [%d/%d] ", pos+1, len(mediaIndices)))
-						} else {
-							mediaBadge = " " + m.styles.Status.Render(fmt.Sprintf("[%d/%d]", pos+1, len(mediaIndices)))
-						}
-					} else {
-						if pos == m.selectedMediaIdx {
-							mediaBadge = " " + m.styles.MediaBadgeSelected.Render(" ▶ MEDIA ")
-						}
-					}
-				}
-			}
-
-			cursorPrefix := "  "
-			if isHovered {
-				cursorPrefix = m.styles.CursorPrefix.Render("▸ ")
-			}
-
-			isSelected := m.isMsgMultiSelected(msg.ID)
-			selectPrefix := ""
-			if isSelected {
-				selectPrefix = m.styles.SelectPrefix.Render("[✓] ")
-			}
-
-			if msg.IsFromMe {
-				header = fmt.Sprintf("%s%s%s %s%s",
-					cursorPrefix,
-					selectPrefix,
-					m.styles.MsgYouHeader.Render("You"),
-					m.styles.Status.Render(timeStr),
-					mediaBadge,
-				)
-			} else {
-				sender := m.resolveMsgSenderName(msg)
-				if sender == "" {
-					sender = "Them"
-				}
-				header = fmt.Sprintf("%s%s%s %s%s",
-					cursorPrefix,
-					selectPrefix,
-					m.styles.SelectedTitle.Render(sender),
-					m.styles.Status.Render(timeStr),
-					mediaBadge,
-				)
-			}
-			msgLines = append(msgLines, header)
-
-			bodyPrefix := "    "
-			if isHovered {
-				bodyPrefix = "  " + m.styles.BodyPrefixCursor.Render("┃ ")
-			} else if isSelected {
-				bodyPrefix = "  " + m.styles.BodyPrefixSelect.Render("┃ ")
-			}
-
-			if msg.QuotedText != "" || msg.QuotedID != "" || msg.IsRevoke {
-				quoteContent := msg.QuotedText
-				quoteSender := msg.QuotedSender
-				if quoteContent == "" {
-					// 1. Try to find the quoted message in activeMsgs or chatMessages
-					for _, prev := range m.activeMsgs {
-						if prev.ID == msg.QuotedID && prev.Body != "" {
-							quoteContent = prev.Body
-							if quoteSender == "" {
-								quoteSender = m.resolveMsgSenderName(prev)
-							}
-							break
-						}
-					}
-					if quoteContent == "" {
-						if chat, ok := m.unreadChats[m.activeChatID]; ok && chat != nil {
-							for _, prev := range chat.Messages {
-								if prev.ID == msg.QuotedID && prev.Body != "" {
-									quoteContent = prev.Body
-									if quoteSender == "" {
-										quoteSender = m.resolveMsgSenderName(prev)
-									}
-									break
-								}
-							}
-						}
-					}
-				}
-				if quoteSender != "" && !isRealChatName(quoteSender, "") {
-					if resolved := m.resolveSenderNameByID(quoteSender); resolved != "" && isRealChatName(resolved, "") {
-						quoteSender = resolved
-					}
-				}
-				if quoteContent == "" {
-					if quoteSender != "" {
-						if msg.IsRevoke {
-							quoteContent = ""
-						} else if msg.IsEdit {
-							quoteContent = quoteSender
-						} else if msg.Type == domain.MessageTypeReaction {
-							quoteContent = "Reacted to " + quoteSender
-						} else {
-							quoteContent = "Replying to " + quoteSender
-						}
-					} else {
-						if msg.IsRevoke {
-							quoteContent = ""
-						} else if msg.IsEdit {
-							quoteContent = "message"
-						} else if msg.Type == domain.MessageTypeReaction {
-							quoteContent = "[Reacted to message]"
-						} else {
-							quoteContent = "[Replying to message]"
-						}
-					}
-				} else if quoteSender != "" && !strings.HasPrefix(quoteContent, quoteSender+":") && !strings.HasPrefix(quoteContent, "Replying to ") && !strings.HasPrefix(quoteContent, "Reacted to ") {
-					if !msg.IsRevoke {
-						quoteContent = quoteSender + ": " + quoteContent
-					}
-				}
-
-				quotePreview := strings.ReplaceAll(m.formatMentions(quoteContent), "\n", " ")
-				maxQuoteW := max(15, cw-12)
-				if len(quotePreview) > maxQuoteW {
-					quotePreview = quotePreview[:maxQuoteW-3] + "..."
-				}
-				var quoteLine string
-				if msg.IsRevoke {
-					revokeTag := m.styles.RevokeTag.Render("[Deleted for everyone]")
-					if quoteContent != "" && quoteContent != msg.Body {
-						cleanText := strings.TrimPrefix(quotePreview, "[Deleted for everyone] ")
-						quoteLine = m.styles.QuoteLinePrefix.Render("┌─ ") + revokeTag + " " + m.styles.QuoteLineClean.Render(cleanText)
-					} else {
-						quoteLine = m.styles.QuoteLinePrefix.Render("┌─ ") + revokeTag
-					}
-				} else if msg.IsEdit {
-					cleanText := strings.TrimPrefix(quotePreview, "[EDIT] ")
-					editTag := m.styles.EditTag.Render("[EDIT] ")
-					quoteLine = m.styles.QuoteLinePrefix.Render("┌─ ") + editTag + m.styles.QuoteLineClean.Render(cleanText)
-				} else {
-					quoteLine = m.styles.QuoteLineClean.Render("┌─ " + quotePreview)
-				}
-				msgLines = append(msgLines, bodyPrefix+quoteLine)
-			}
-
-			wrapped := wrapStyle.Render(m.styleMentionsForDisplay(msg.Body))
-			for _, wl := range strings.Split(wrapped, "\n") {
-				msgLines = append(msgLines, bodyPrefix+wl)
-			}
-			if i < len(m.activeMsgs)-1 {
-				msgLines = append(msgLines, "")
-			}
-		}
-	}
+	msgLines := m.renderChatMessageLines(cw, 0)
 
 	replyBarLines := 0
 	var replyBarStr string
@@ -5398,25 +5429,14 @@ func (m *Model) renderChatView() []string {
 	inputLines := strings.Split(m.input.View(), "\n")
 	inputH := len(inputLines) + replyBarLines + editBarLines + len(mentionHintLines)
 	availH := max(1, m.maxCanvasHeight()-5-inputH)
+	m.chatScrollOffset = max(0, min(m.chatScrollOffset, len(msgLines)-availH))
+	end := len(msgLines) - m.chatScrollOffset
+	start := max(0, end-availH)
+	lines = append(lines, msgLines[start:end]...)
+
 	scrollInfo := ""
-
-	if len(msgLines) <= availH {
-		lines = append(lines, msgLines...)
-	} else {
-		maxOffset := len(msgLines) - availH
-		if m.chatScrollOffset > maxOffset {
-			m.chatScrollOffset = maxOffset
-		}
-		if m.chatScrollOffset < 0 {
-			m.chatScrollOffset = 0
-		}
-		end := len(msgLines) - m.chatScrollOffset
-		start := max(0, end-availH)
-		lines = append(lines, msgLines[start:end]...)
-
-		if m.chatScrollOffset > 0 {
-			scrollInfo = fmt.Sprintf(" · [PgUp/PgDn] (%d lines up)", m.chatScrollOffset)
-		}
+	if m.chatScrollOffset > 0 {
+		scrollInfo = fmt.Sprintf(" · [PgUp/PgDn] (%d lines up)", m.chatScrollOffset)
 	}
 
 	// Pad with blank lines if fewer than availH

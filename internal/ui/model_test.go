@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -601,6 +602,85 @@ func TestChatViewportAndScrolling(t *testing.T) {
 	inputIdx := len(chatLines) - 2
 	if chatLines[inputIdx-1] != "" {
 		t.Errorf("Expected blank padding line directly above message input box, got: %q", chatLines[inputIdx-1])
+	}
+}
+
+func TestIncomingMessagesPreserveChatViewport(t *testing.T) {
+	altJ := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}, Alt: true}
+	altK := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}, Alt: true}
+	for _, tt := range []struct {
+		name   string
+		keys   []tea.KeyMsg
+		hidden bool
+		follow bool
+	}{
+		{name: "follow at bottom", follow: true},
+		{name: "scrollback", keys: []tea.KeyMsg{{Type: tea.KeyPgUp}}},
+		{name: "navigating older messages", keys: []tea.KeyMsg{altJ}},
+		{name: "navigating at bottom in hidden chat", keys: []tea.KeyMsg{altK}, hidden: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			model := NewModel(context.Background(), &mockAdapter{})
+			model.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+			model.view = ViewChat
+			model.activeChatID = "111@s.whatsapp.net"
+			model.activeName = "Alice"
+			if tt.hidden {
+				model.cfg = &config.Config{Hidden: []string{model.activeChatID}}
+			}
+
+			timestamp := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.Local)
+			for i := 0; i < 15; i++ {
+				model.activeMsgs = append(model.activeMsgs, domain.Message{
+					ID:        fmt.Sprintf("msg-%d", i),
+					ChatID:    model.activeChatID,
+					Sender:    model.activeChatID,
+					Timestamp: timestamp,
+					Body:      fmt.Sprintf("Original message %d", i),
+				})
+			}
+			for _, key := range tt.keys {
+				model.Update(key)
+			}
+			before := model.renderChatView()
+			selected := model.selectedMsgIdx
+
+			// Exercise a burst with a date divider, a quoted reply and wrapped text.
+			model.msgChan <- domain.Message{
+				ID:        "newest",
+				ChatID:    model.activeChatID,
+				Sender:    model.activeChatID,
+				Timestamp: timestamp.AddDate(0, 0, 1),
+				Body:      "Newest message",
+			}
+			model.Update(incomingMsg{
+				ID:        "wrapped",
+				ChatID:    model.activeChatID,
+				Sender:    model.activeChatID,
+				Timestamp: timestamp.AddDate(0, 0, 1),
+				QuotedID:  "msg-14",
+				Body:      strings.Repeat("New text that wraps in the terminal. ", 5),
+			})
+			after := model.renderChatView()
+
+			if got := len(model.activeMsgs); got != 17 {
+				t.Fatalf("Expected both incoming messages to be appended, got %d total messages", got)
+			}
+			if model.selectedMsgIdx != selected {
+				t.Errorf("Expected selected message index %d, got %d", selected, model.selectedMsgIdx)
+			}
+			if tt.follow {
+				if model.chatScrollOffset != 0 || !strings.Contains(strings.Join(after, "\n"), "Newest message") {
+					t.Errorf("Expected chat to follow the latest message, got scroll offset %d", model.chatScrollOffset)
+				}
+				return
+			}
+			// Compare the transcript rows. The footer can change to show the new offset.
+			messageAreaEnd := model.maxCanvasHeight() - 3
+			if !slices.Equal(before[3:messageAreaEnd], after[3:messageAreaEnd]) {
+				t.Errorf("Incoming messages shifted the visible chat history\nbefore: %q\nafter:  %q", before[3:messageAreaEnd], after[3:messageAreaEnd])
+			}
+		})
 	}
 }
 
