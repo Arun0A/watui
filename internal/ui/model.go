@@ -3358,6 +3358,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 				return nil
 			}
 			m.selectedMsgIdx = -1
+			m.chatScrollOffset = 0
 			m.input.Focus()
 			m.previewStatus = ""
 			return textinput.Blink

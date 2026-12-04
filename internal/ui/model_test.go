@@ -609,14 +609,15 @@ func TestIncomingMessageChatViewport(t *testing.T) {
 	altJ := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}, Alt: true}
 	altK := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}, Alt: true}
 	for _, tt := range []struct {
-		name   string
-		keys   []tea.KeyMsg
-		hidden bool
-		follow bool
+		name           string
+		keys           []tea.KeyMsg
+		hidden         bool
+		follow         bool
+		exitNavigation bool
 	}{
 		{name: "follow at bottom", follow: true},
 		{name: "follow while scrolled up", keys: []tea.KeyMsg{{Type: tea.KeyPgUp}}, follow: true},
-		{name: "follow after leaving navigation", keys: []tea.KeyMsg{altJ, {Type: tea.KeyEsc}}, follow: true},
+		{name: "follow after leaving navigation", keys: []tea.KeyMsg{altJ}, follow: true, exitNavigation: true},
 		{name: "navigating older messages", keys: []tea.KeyMsg{altJ}},
 		{name: "navigating at bottom in hidden chat", keys: []tea.KeyMsg{altK}, hidden: true},
 	} {
@@ -642,6 +643,15 @@ func TestIncomingMessageChatViewport(t *testing.T) {
 			}
 			for _, key := range tt.keys {
 				model.Update(key)
+			}
+			if tt.exitNavigation {
+				if model.chatScrollOffset <= 0 {
+					t.Fatal("Expected to be scrolled up before leaving navigation")
+				}
+				model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+				if model.chatScrollOffset != 0 || !strings.Contains(strings.Join(model.renderChatView(), "\n"), "Original message 14") {
+					t.Fatal("Expected Escape to show the latest message immediately")
+				}
 			}
 			before := model.renderChatView()
 			selected := model.selectedMsgIdx
@@ -5070,6 +5080,8 @@ func TestMultiSelect_ToggleAndAdvance(t *testing.T) {
 	}
 
 	// 5. Press Esc: should clear selection while remaining in hover mode
+	_ = model.updateChat(tea.KeyMsg{Type: tea.KeyPgUp})
+	offset := model.chatScrollOffset
 	_ = model.updateChat(tea.KeyMsg{Type: tea.KeyEsc})
 	if len(model.multiSelectedMsgs) != 0 {
 		t.Errorf("Expected selection to be cleared on Esc, got %d", len(model.multiSelectedMsgs))
@@ -5077,11 +5089,17 @@ func TestMultiSelect_ToggleAndAdvance(t *testing.T) {
 	if model.selectedMsgIdx < 0 {
 		t.Errorf("Expected to remain in hover mode on first Esc")
 	}
+	if model.chatScrollOffset != offset {
+		t.Errorf("Expected first Esc to keep scroll offset %d, got %d", offset, model.chatScrollOffset)
+	}
 
 	// 6. Press Esc again: returns to input mode
 	_ = model.updateChat(tea.KeyMsg{Type: tea.KeyEsc})
 	if model.selectedMsgIdx != -1 {
 		t.Errorf("Expected to exit hover mode on second Esc, got %d", model.selectedMsgIdx)
+	}
+	if model.chatScrollOffset != 0 {
+		t.Errorf("Expected second Esc to scroll to the latest message, got offset %d", model.chatScrollOffset)
 	}
 }
 
