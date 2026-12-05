@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -602,6 +603,168 @@ func TestChatViewportAndScrolling(t *testing.T) {
 	if chatLines[inputIdx-1] != "" {
 		t.Errorf("Expected blank padding line directly above message input box, got: %q", chatLines[inputIdx-1])
 	}
+}
+
+func TestIncomingMessageChatViewport(t *testing.T) {
+	altJ := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}, Alt: true}
+	altK := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}, Alt: true}
+	for _, tt := range []struct {
+		name           string
+		keys           []tea.KeyMsg
+		hidden         bool
+		follow         bool
+		exitNavigation bool
+	}{
+		{name: "follow at bottom", follow: true},
+		{name: "follow while scrolled up", keys: []tea.KeyMsg{{Type: tea.KeyPgUp}}, follow: true},
+		{name: "follow after leaving navigation", keys: []tea.KeyMsg{altJ}, follow: true, exitNavigation: true},
+		{name: "navigating older messages", keys: []tea.KeyMsg{altJ}},
+		{name: "navigating at bottom in hidden chat", keys: []tea.KeyMsg{altK}, hidden: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			model := NewModel(context.Background(), &mockAdapter{})
+			model.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+			model.view = ViewChat
+			model.activeChatID = "111@s.whatsapp.net"
+			model.activeName = "Alice"
+			if tt.hidden {
+				model.cfg = &config.Config{Hidden: []string{model.activeChatID}}
+			}
+
+			timestamp := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.Local)
+			for i := 0; i < 15; i++ {
+				model.activeMsgs = append(model.activeMsgs, domain.Message{
+					ID:        fmt.Sprintf("msg-%d", i),
+					ChatID:    model.activeChatID,
+					Sender:    model.activeChatID,
+					Timestamp: timestamp,
+					Body:      fmt.Sprintf("Original message %d", i),
+				})
+			}
+			for _, key := range tt.keys {
+				model.Update(key)
+			}
+			if tt.exitNavigation {
+				if model.chatScrollOffset <= 0 {
+					t.Fatal("Expected to be scrolled up before leaving navigation")
+				}
+				model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+				if model.chatScrollOffset != 0 || !strings.Contains(strings.Join(model.renderChatView(), "\n"), "Original message 14") {
+					t.Fatal("Expected Escape to show the latest message immediately")
+				}
+			}
+			before := model.renderChatView()
+			selected := model.selectedMsgIdx
+
+			// Exercise a burst with a date divider, a quoted reply and wrapped text.
+			model.msgChan <- domain.Message{
+				ID:        "newest",
+				ChatID:    model.activeChatID,
+				Sender:    model.activeChatID,
+				Timestamp: timestamp.AddDate(0, 0, 1),
+				Body:      "Newest message",
+			}
+			model.Update(incomingMsg{
+				ID:        "wrapped",
+				ChatID:    model.activeChatID,
+				Sender:    model.activeChatID,
+				Timestamp: timestamp.AddDate(0, 0, 1),
+				QuotedID:  "msg-14",
+				Body:      strings.Repeat("New text that wraps in the terminal. ", 5),
+			})
+			after := model.renderChatView()
+
+			if got := len(model.activeMsgs); got != 17 {
+				t.Fatalf("Expected both incoming messages to be appended, got %d total messages", got)
+			}
+			if model.selectedMsgIdx != selected {
+				t.Errorf("Expected selected message index %d, got %d", selected, model.selectedMsgIdx)
+			}
+			if tt.follow {
+				if model.chatScrollOffset != 0 || !strings.Contains(strings.Join(after, "\n"), "Newest message") {
+					t.Errorf("Expected chat to follow the latest message, got scroll offset %d", model.chatScrollOffset)
+				}
+				if strings.Contains(after[len(after)-1], "new message") {
+					t.Errorf("Expected no new message notice outside nav mode, got footer %q", after[len(after)-1])
+				}
+				return
+			}
+			// Compare the transcript rows. The footer can change to show the new offset.
+			messageAreaEnd := model.maxCanvasHeight() - 3
+			if !slices.Equal(before[3:messageAreaEnd], after[3:messageAreaEnd]) {
+				t.Errorf("Incoming messages shifted the visible chat history\nbefore: %q\nafter:  %q", before[3:messageAreaEnd], after[3:messageAreaEnd])
+			}
+			if !strings.Contains(after[len(after)-1], "2 new messages") {
+				t.Errorf("Expected footer to show '2 new messages', got %q", after[len(after)-1])
+			}
+
+			// Exiting nav mode removes the new message notice and jumps to bottom.
+			model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+			exited := model.renderChatView()
+			if model.navNewMsgCount != 0 || strings.Contains(exited[len(exited)-1], "new message") {
+				t.Errorf("Expected new message notice to clear on nav mode exit, got count=%d footer=%q", model.navNewMsgCount, exited[len(exited)-1])
+			}
+		})
+	}
+
+	t.Run("singular then plural notice and clearing on scroll to bottom", func(t *testing.T) {
+		model := NewModel(context.Background(), &mockAdapter{})
+		model.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		model.view = ViewChat
+		model.activeChatID = "111@s.whatsapp.net"
+		model.activeName = "Alice"
+
+		timestamp := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.Local)
+		for i := 0; i < 15; i++ {
+			model.activeMsgs = append(model.activeMsgs, domain.Message{
+				ID:        fmt.Sprintf("msg-%d", i),
+				ChatID:    model.activeChatID,
+				Sender:    model.activeChatID,
+				Timestamp: timestamp,
+				Body:      fmt.Sprintf("Original message %d", i),
+			})
+		}
+
+		// Enter nav mode and scroll up via 'k'
+		model.Update(altK)
+		model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+
+		model.Update(incomingMsg{
+			ID:        "inc-1",
+			ChatID:    model.activeChatID,
+			Sender:    model.activeChatID,
+			Timestamp: timestamp.Add(time.Minute),
+			Body:      "Incoming 1",
+		})
+		view1 := model.renderChatView()
+		if !strings.Contains(view1[len(view1)-1], "1 new message") {
+			t.Errorf("Expected footer to show '1 new message', got %q", view1[len(view1)-1])
+		}
+
+		model.Update(incomingMsg{
+			ID:        "inc-2",
+			ChatID:    model.activeChatID,
+			Sender:    model.activeChatID,
+			Timestamp: timestamp.Add(2 * time.Minute),
+			Body:      "Incoming 2",
+		})
+		view2 := model.renderChatView()
+		if !strings.Contains(view2[len(view2)-1], "2 new messages") {
+			t.Errorf("Expected footer to show '2 new messages', got %q", view2[len(view2)-1])
+		}
+
+		// Scrolling all the way down in nav mode clears the notice since latest messages are now visible
+		for i := 0; i < 5; i++ {
+			model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+		}
+		viewBottom := model.renderChatView()
+		if model.chatScrollOffset != 0 {
+			t.Fatalf("Expected scroll offset 0 at newest message, got %d", model.chatScrollOffset)
+		}
+		if model.navNewMsgCount != 0 || strings.Contains(viewBottom[len(viewBottom)-1], "new message") {
+			t.Errorf("Expected new message notice to clear after scrolling to bottom, got footer %q", viewBottom[len(viewBottom)-1])
+		}
+	})
 }
 
 func TestViewLineCountNeverExceedsHeight(t *testing.T) {
@@ -2746,6 +2909,10 @@ func TestChatMessageHoverNavigationAndActions(t *testing.T) {
 	if model.input.Focused() {
 		t.Errorf("Expected text input to blur when hovering message")
 	}
+	model.updateChat(tea.KeyMsg{Type: tea.KeyDown})
+	if model.selectedMsgIdx != 2 {
+		t.Errorf("Expected Down on the newest message to stay at index 2, got %d", model.selectedMsgIdx)
+	}
 
 	// 5. 'k' moves up to msg1 (Image media)
 	model.updateChat(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
@@ -2763,6 +2930,10 @@ func TestChatMessageHoverNavigationAndActions(t *testing.T) {
 	model.updateChat(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
 	if model.selectedMsgIdx != 0 {
 		t.Errorf("Expected selectedMsgIdx to be 0 after 'k', got %d", model.selectedMsgIdx)
+	}
+	model.updateChat(tea.KeyMsg{Type: tea.KeyUp})
+	if model.selectedMsgIdx != 0 {
+		t.Errorf("Expected Up on the oldest message to stay at index 0, got %d", model.selectedMsgIdx)
 	}
 
 	// 8. Press 'p' on non-media message (msg0) should not preview
@@ -4989,6 +5160,8 @@ func TestMultiSelect_ToggleAndAdvance(t *testing.T) {
 	}
 
 	// 5. Press Esc: should clear selection while remaining in hover mode
+	_ = model.updateChat(tea.KeyMsg{Type: tea.KeyPgUp})
+	offset := model.chatScrollOffset
 	_ = model.updateChat(tea.KeyMsg{Type: tea.KeyEsc})
 	if len(model.multiSelectedMsgs) != 0 {
 		t.Errorf("Expected selection to be cleared on Esc, got %d", len(model.multiSelectedMsgs))
@@ -4996,11 +5169,17 @@ func TestMultiSelect_ToggleAndAdvance(t *testing.T) {
 	if model.selectedMsgIdx < 0 {
 		t.Errorf("Expected to remain in hover mode on first Esc")
 	}
+	if model.chatScrollOffset != offset {
+		t.Errorf("Expected first Esc to keep scroll offset %d, got %d", offset, model.chatScrollOffset)
+	}
 
 	// 6. Press Esc again: returns to input mode
 	_ = model.updateChat(tea.KeyMsg{Type: tea.KeyEsc})
 	if model.selectedMsgIdx != -1 {
 		t.Errorf("Expected to exit hover mode on second Esc, got %d", model.selectedMsgIdx)
+	}
+	if model.chatScrollOffset != 0 {
+		t.Errorf("Expected second Esc to scroll to the latest message, got offset %d", model.chatScrollOffset)
 	}
 }
 
