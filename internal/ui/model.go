@@ -80,6 +80,7 @@ type Model struct {
 	activeName       string
 	activeMsgs       []domain.Message
 	chatScrollOffset int
+	navNewMsgCount   int // new messages arrived while scrolled up in nav mode
 	input            textarea.Model
 	selectedMsgIdx   int             // targeted message index within activeChat (-1 when unfocused)
 	replyToMsg       *domain.Message // message being replied to (nil if none)
@@ -589,6 +590,7 @@ func (m *Model) handleConfirmDelete(msg tea.KeyMsg) (bool, tea.Cmd) {
 			}
 			if len(m.activeMsgs) == 0 {
 				m.selectedMsgIdx = -1
+				m.navNewMsgCount = 0
 				m.input.Focus()
 			} else {
 				if m.selectedMsgIdx >= len(m.activeMsgs) {
@@ -620,6 +622,7 @@ func (m *Model) handleConfirmDelete(msg tea.KeyMsg) (bool, tea.Cmd) {
 			}
 			if len(m.activeMsgs) == 0 {
 				m.selectedMsgIdx = -1
+				m.navNewMsgCount = 0
 				m.input.Focus()
 			} else {
 				if m.selectedMsgIdx >= len(m.activeMsgs) {
@@ -2174,9 +2177,11 @@ func (m *Model) appendIncomingChatMessage(msg domain.Message) {
 	m.activeMsgs = append(m.activeMsgs, msg)
 	if m.selectedMsgIdx < 0 {
 		m.chatScrollOffset = 0
+		m.navNewMsgCount = 0
 	} else if start > 0 {
 		// The offset is measured from the end of the rendered transcript.
 		m.chatScrollOffset += len(m.renderChatMessageLines(m.contentWidth(), start))
+		m.navNewMsgCount++
 	}
 }
 
@@ -2643,6 +2648,7 @@ func (m *Model) updateUnreadList(msg tea.KeyMsg) tea.Cmd {
 				m.activeMsgs = append(m.activeMsgs, item)
 			}
 			m.chatScrollOffset = 0
+			m.navNewMsgCount = 0
 			m.input.Reset()
 			m.input.SetHeight(1)
 			m.input.Focus()
@@ -3359,6 +3365,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 			}
 			m.selectedMsgIdx = -1
 			m.chatScrollOffset = 0
+			m.navNewMsgCount = 0
 			m.input.Focus()
 			m.previewStatus = ""
 			return textinput.Blink
@@ -3392,6 +3399,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 			}
 			m.editTargetMsg = nil
 			m.selectedMsgIdx = -1
+			m.navNewMsgCount = 0
 			m.input.Focus()
 			m.previewStatus = ""
 			return textinput.Blink
@@ -3436,6 +3444,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 				m.input.CursorEnd()
 				m.input.SetHeight(min(5, max(1, m.input.LineCount())))
 				m.selectedMsgIdx = -1
+				m.navNewMsgCount = 0
 				m.input.Focus()
 				m.previewStatus = ""
 				return textinput.Blink
@@ -3447,6 +3456,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 				return nil
 			}
 			m.selectedMsgIdx = -1
+			m.navNewMsgCount = 0
 			m.input.Focus()
 			m.previewStatus = "Pasting from clipboard..."
 			return m.pasteClipboardCmd()
@@ -4165,6 +4175,7 @@ func (m *Model) updateContactPicker(msg tea.KeyMsg) tea.Cmd {
 			m.readChats[contact.JID] = true
 			m.mu.Unlock()
 			m.chatScrollOffset = 0
+			m.navNewMsgCount = 0
 			m.input.Reset()
 			m.input.SetHeight(1)
 			m.input.Focus()
@@ -4239,6 +4250,7 @@ func (m *Model) updateContactPicker(msg tea.KeyMsg) tea.Cmd {
 			m.readChats[targetID] = true
 			m.mu.Unlock()
 			m.chatScrollOffset = 0
+			m.navNewMsgCount = 0
 			m.input.Reset()
 			m.input.SetHeight(1)
 			m.input.Focus()
@@ -5425,6 +5437,9 @@ func (m *Model) renderChatView() []string {
 	inputH := len(inputLines) + replyBarLines + editBarLines + len(mentionHintLines)
 	availH := max(1, m.maxCanvasHeight()-5-inputH)
 	m.chatScrollOffset = max(0, min(m.chatScrollOffset, len(msgLines)-availH))
+	if m.chatScrollOffset == 0 || m.selectedMsgIdx < 0 {
+		m.navNewMsgCount = 0
+	}
 	end := len(msgLines) - m.chatScrollOffset
 	start := max(0, end-availH)
 	lines = append(lines, msgLines[start:end]...)
@@ -5479,6 +5494,15 @@ func (m *Model) renderChatView() []string {
 		}
 	}
 
+	newMsgNotice := ""
+	if m.selectedMsgIdx >= 0 && m.navNewMsgCount > 0 && m.chatScrollOffset > 0 {
+		if m.navNewMsgCount == 1 {
+			newMsgNotice = "1 new message"
+		} else {
+			newMsgNotice = fmt.Sprintf("%d new messages", m.navNewMsgCount)
+		}
+	}
+
 	statusNotice := ""
 	if m.promptOpenWith {
 		statusNotice = m.styles.PromptText.Render("Open with: ") + m.openWithInput.View() + m.styles.PromptEsc.Render(" (Enter to open, Esc to cancel)")
@@ -5499,6 +5523,11 @@ func (m *Model) renderChatView() []string {
 		statusNotice = m.styles.ErrorText.Render(promptText)
 	} else if m.previewStatus != "" {
 		statusNotice = m.styles.NoticeText.Render(m.previewStatus)
+		if newMsgNotice != "" {
+			statusNotice += m.styles.Help.Render(" · ") + m.styles.PromptText.Render(newMsgNotice)
+		}
+	} else if newMsgNotice != "" {
+		statusNotice = m.styles.PromptText.Render(newMsgNotice)
 	}
 
 	if dynamicHelp != "" && statusNotice != "" {

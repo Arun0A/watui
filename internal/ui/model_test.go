@@ -684,6 +684,9 @@ func TestIncomingMessageChatViewport(t *testing.T) {
 				if model.chatScrollOffset != 0 || !strings.Contains(strings.Join(after, "\n"), "Newest message") {
 					t.Errorf("Expected chat to follow the latest message, got scroll offset %d", model.chatScrollOffset)
 				}
+				if strings.Contains(after[len(after)-1], "new message") {
+					t.Errorf("Expected no new message notice outside nav mode, got footer %q", after[len(after)-1])
+				}
 				return
 			}
 			// Compare the transcript rows. The footer can change to show the new offset.
@@ -691,8 +694,77 @@ func TestIncomingMessageChatViewport(t *testing.T) {
 			if !slices.Equal(before[3:messageAreaEnd], after[3:messageAreaEnd]) {
 				t.Errorf("Incoming messages shifted the visible chat history\nbefore: %q\nafter:  %q", before[3:messageAreaEnd], after[3:messageAreaEnd])
 			}
+			if !strings.Contains(after[len(after)-1], "2 new messages") {
+				t.Errorf("Expected footer to show '2 new messages', got %q", after[len(after)-1])
+			}
+
+			// Exiting nav mode removes the new message notice and jumps to bottom.
+			model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+			exited := model.renderChatView()
+			if model.navNewMsgCount != 0 || strings.Contains(exited[len(exited)-1], "new message") {
+				t.Errorf("Expected new message notice to clear on nav mode exit, got count=%d footer=%q", model.navNewMsgCount, exited[len(exited)-1])
+			}
 		})
 	}
+
+	t.Run("singular then plural notice and clearing on scroll to bottom", func(t *testing.T) {
+		model := NewModel(context.Background(), &mockAdapter{})
+		model.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		model.view = ViewChat
+		model.activeChatID = "111@s.whatsapp.net"
+		model.activeName = "Alice"
+
+		timestamp := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.Local)
+		for i := 0; i < 15; i++ {
+			model.activeMsgs = append(model.activeMsgs, domain.Message{
+				ID:        fmt.Sprintf("msg-%d", i),
+				ChatID:    model.activeChatID,
+				Sender:    model.activeChatID,
+				Timestamp: timestamp,
+				Body:      fmt.Sprintf("Original message %d", i),
+			})
+		}
+
+		// Enter nav mode and scroll up via 'k'
+		model.Update(altK)
+		model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+
+		model.Update(incomingMsg{
+			ID:        "inc-1",
+			ChatID:    model.activeChatID,
+			Sender:    model.activeChatID,
+			Timestamp: timestamp.Add(time.Minute),
+			Body:      "Incoming 1",
+		})
+		view1 := model.renderChatView()
+		if !strings.Contains(view1[len(view1)-1], "1 new message") {
+			t.Errorf("Expected footer to show '1 new message', got %q", view1[len(view1)-1])
+		}
+
+		model.Update(incomingMsg{
+			ID:        "inc-2",
+			ChatID:    model.activeChatID,
+			Sender:    model.activeChatID,
+			Timestamp: timestamp.Add(2 * time.Minute),
+			Body:      "Incoming 2",
+		})
+		view2 := model.renderChatView()
+		if !strings.Contains(view2[len(view2)-1], "2 new messages") {
+			t.Errorf("Expected footer to show '2 new messages', got %q", view2[len(view2)-1])
+		}
+
+		// Scrolling all the way down in nav mode clears the notice since latest messages are now visible
+		for i := 0; i < 5; i++ {
+			model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+		}
+		viewBottom := model.renderChatView()
+		if model.chatScrollOffset != 0 {
+			t.Fatalf("Expected scroll offset 0 at newest message, got %d", model.chatScrollOffset)
+		}
+		if model.navNewMsgCount != 0 || strings.Contains(viewBottom[len(viewBottom)-1], "new message") {
+			t.Errorf("Expected new message notice to clear after scrolling to bottom, got footer %q", viewBottom[len(viewBottom)-1])
+		}
+	})
 }
 
 func TestViewLineCountNeverExceedsHeight(t *testing.T) {
