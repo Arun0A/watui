@@ -1327,7 +1327,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.Item.Text != "" {
-			m.input.InsertString(msg.Item.Text)
+			m.input.InsertString(normalizeLineEndings(msg.Item.Text))
 			m.input.SetHeight(min(5, max(1, m.input.LineCount())))
 			m.updateMentionHints()
 			m.previewStatus = ""
@@ -3440,7 +3440,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 				}
 				m.editTargetMsg = &target
 				m.replyToMsg = nil
-				m.input.SetValue(target.Body)
+				m.input.SetValue(normalizeLineEndings(target.Body))
 				m.input.CursorEnd()
 				m.input.SetHeight(min(5, max(1, m.input.LineCount())))
 				m.selectedMsgIdx = -1
@@ -4108,6 +4108,10 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 			}
 			return messageSentMsg(sentMsg)
 		}
+	}
+
+	if msg.Paste && msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+		msg.Runes = []rune(normalizeLineEndings(string(msg.Runes)))
 	}
 
 	var cmd tea.Cmd
