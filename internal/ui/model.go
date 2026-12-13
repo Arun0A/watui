@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -375,13 +376,18 @@ func NewModel(ctx context.Context, adapter domain.WhatsAppAdapter, cfgs ...*conf
 			default:
 			}
 		})
+		var directStatusAllowed atomic.Bool
+		directStatusAllowed.Store(true)
 		adapter.OnStatus(func(s domain.ConnectionStatus) {
-			m.status = s
+			if directStatusAllowed.Load() {
+				m.status = s
+			}
 			select {
 			case m.statusChan <- s:
 			default:
 			}
 		})
+		directStatusAllowed.Store(false)
 		adapter.OnChatDismissed(func(chatID string) {
 			select {
 			case m.dismissChan <- chatID:

@@ -11,6 +11,7 @@ import (
 	"image/png"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1912,5 +1913,83 @@ func TestSyncAppStateWhenNotLoggedIn(t *testing.T) {
 	adapter.handleEvent(&events.Connected{})
 	if adapter.currentStatus != domain.StatusWaitingQR {
 		t.Errorf("expected currentStatus to remain StatusWaitingQR, got %v", adapter.currentStatus)
+	}
+}
+
+func TestLoadArchivedChatsConcurrentAccessAndEvents(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatalf("failed to open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+
+	_, err = db.Exec(`
+		CREATE TABLE whatsmeow_chat_settings (
+			our_jid TEXT,
+			chat_jid TEXT PRIMARY KEY,
+			archived INTEGER
+		);
+		CREATE TABLE whatsmeow_lid_map (
+			lid TEXT PRIMARY KEY,
+			pn TEXT
+		);
+	`)
+	if err != nil {
+		t.Fatalf("failed to create tables: %v", err)
+	}
+	for i := 0; i < 40; i++ {
+		_, _ = db.Exec("INSERT INTO whatsmeow_chat_settings (our_jid, chat_jid, archived) VALUES (?, ?, ?)",
+			"me@s.whatsapp.net", fmt.Sprintf("10000000%02d@s.whatsapp.net", i), i%2)
+	}
+
+	adapter := &Adapter{
+		localDB:       db,
+		archivedChats: make(map[string]bool),
+		ctx:           context.Background(),
+	}
+	adapter.OnChatArchived(func(chatID string, archived bool) {
+		// Ensure callbacks do not deadlock even when reading archive state
+		_ = adapter.IsChatArchived(chatID)
+	})
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				adapter.loadArchivedChats()
+				archivedFlag := (i+worker)%2 == 0
+				adapter.handleEvent(&events.Archive{
+					JID: types.NewJID(fmt.Sprintf("10000000%02d", i%40), types.DefaultUserServer),
+					Action: &waSyncAction.ArchiveChatAction{
+						Archived: &archivedFlag,
+					},
+				})
+				_ = adapter.IsChatArchived("1000000001@s.whatsapp.net")
+				_ = adapter.GetArchivedChats()
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestPairSuccessWaitsForConnected(t *testing.T) {
+	adapter := &Adapter{
+		currentStatus: domain.StatusWaitingQR,
+		ctx:           context.Background(),
+	}
+	var statuses []domain.ConnectionStatus
+	adapter.OnStatus(func(s domain.ConnectionStatus) {
+		statuses = append(statuses, s)
+	})
+
+	adapter.handleEvent(&events.PairSuccess{})
+	if adapter.currentStatus != domain.StatusConnecting {
+		t.Fatalf("expected StatusConnecting after PairSuccess (awaiting post-515 Connected), got %v", adapter.currentStatus)
+	}
+	if len(statuses) == 0 || statuses[len(statuses)-1] != domain.StatusConnecting {
+		t.Fatalf("expected last status notification to be StatusConnecting, got %v", statuses)
 	}
 }

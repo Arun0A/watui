@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -311,6 +312,7 @@ func main() {
 		}
 	}
 
+	alreadyConnected := false
 	if !isRemote {
 		// Standalone mode: daemon is not running, initialize direct local adapter
 		var err error
@@ -335,12 +337,27 @@ func main() {
 			fmt.Println("[*] Generating pairing QR code...")
 
 			connectedChan := make(chan struct{})
+			failedChan := make(chan struct{})
+			var sawPairingAttempt atomic.Bool
 			adapter.OnStatus(func(status domain.ConnectionStatus) {
-				if status == domain.StatusConnected {
-					select {
-					case <-connectedChan:
-					default:
-						close(connectedChan)
+				switch status {
+				case domain.StatusWaitingQR:
+					sawPairingAttempt.Store(true)
+				case domain.StatusConnected:
+					if adapter.IsLoggedIn() {
+						select {
+						case <-connectedChan:
+						default:
+							close(connectedChan)
+						}
+					}
+				case domain.StatusDisconnected:
+					if sawPairingAttempt.Load() && !adapter.IsLoggedIn() {
+						select {
+						case <-failedChan:
+						default:
+							close(failedChan)
+						}
 					}
 				}
 			})
@@ -353,8 +370,12 @@ func main() {
 
 			select {
 			case <-connectedChan:
-				fmt.Println("[*] Pairing successful! Launching...")
-				time.Sleep(500 * time.Millisecond)
+				fmt.Println("[*] Pairing and session handshake complete! Launching...")
+				alreadyConnected = true
+			case <-failedChan:
+				fmt.Fprintln(os.Stderr, "[!] QR pairing timed out or failed. Please restart watui to try again.")
+				adapter.Disconnect()
+				os.Exit(1)
 			case <-sigChan:
 				fmt.Println("\n[*] Pairing aborted.")
 				adapter.Disconnect()
@@ -363,7 +384,7 @@ func main() {
 		}
 	}
 
-	if !*cliMode {
+	if !*cliMode && !alreadyConnected {
 		// Connect asynchronously in background so TUI launches quickly and status is synchronized
 		go func() {
 			_ = adapter.Connect(ctx)
@@ -379,7 +400,7 @@ func main() {
 		}
 		fmt.Println("───────────────────────────────────────────────────────")
 
-		if !isRemote {
+		if !isRemote && !alreadyConnected {
 			err = adapter.Connect(ctx)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Connection failed: %v\n", err)

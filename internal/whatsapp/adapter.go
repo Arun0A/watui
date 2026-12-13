@@ -88,12 +88,15 @@ type Adapter struct {
 	mediaMu    sync.RWMutex
 	mediaCache map[string]*waE2E.Message
 
-	archivedMu       sync.RWMutex
-	archivedChats    map[string]bool
-	archivedHandlers []func(chatID string, archived bool)
+	archivedMu         sync.RWMutex
+	archivedLoadMu     sync.Mutex
+	archivedChats      map[string]bool
+	archivedHandlers   []func(chatID string, archived bool)
+	stateReloadPending atomic.Bool
 
-	mutedMu    sync.RWMutex
-	mutedChats map[string]time.Time
+	mutedMu     sync.RWMutex
+	mutedLoadMu sync.Mutex
+	mutedChats  map[string]time.Time
 
 	lidMapMu        sync.RWMutex
 	lidMapCache     map[string]string
@@ -104,6 +107,7 @@ type Adapter struct {
 	groupParticipants   map[string][]domain.Contact
 
 	ephemeralMu        sync.RWMutex
+	ephemeralLoadMu    sync.Mutex
 	ephemeralTimers    map[string]uint32
 	ephemeralSettingTS map[string]int64
 	ephemeralHandlers  []func(chatID string, timer uint32)
@@ -783,13 +787,9 @@ func NewAdapter(ctx context.Context, cfg Config) (*Adapter, error) {
 		cancel:             cancel,
 	}
 
-	if localDB != nil {
-		adapter.loadEphemeralChats()
-	}
-
 	client.AddEventHandler(adapter.handleEvent)
 
-	// Preload local SQLite contacts, cached groups, and archived chats immediately
+	// Preload local SQLite contacts, cached groups, archived, muted, and ephemeral chats immediately
 	if adapter.IsLoggedIn() {
 		adapter.ensureLIDMap()
 		initial := adapter.fetchLocalContacts(adapterCtx)
@@ -800,6 +800,8 @@ func NewAdapter(ctx context.Context, cfg Config) (*Adapter, error) {
 		}
 		adapter.loadArchivedChats()
 		adapter.loadMutedChats()
+		adapter.loadEphemeralChats()
+	} else if localDB != nil {
 		adapter.loadEphemeralChats()
 	}
 
@@ -846,17 +848,22 @@ func (a *Adapter) setStatus(status domain.ConnectionStatus) {
 
 // Connect starts the WebSocket and completes authentication or QR pairing.
 func (a *Adapter) Connect(ctx context.Context) error {
-	a.setStatus(domain.StatusConnecting)
+	if a.client == nil {
+		return errors.New("whatsapp client not initialized")
+	}
 
 	if a.client.Store.ID == nil {
+		a.setStatus(domain.StatusConnecting)
 		// Device is not paired yet. Request QR channel.
 		qrChan, err := a.client.GetQRChannel(ctx)
 		if err != nil {
+			a.setStatus(domain.StatusDisconnected)
 			return fmt.Errorf("failed to get QR channel: %w", err)
 		}
 
 		err = a.client.Connect()
 		if err != nil {
+			a.setStatus(domain.StatusDisconnected)
 			return fmt.Errorf("failed to connect: %w", err)
 		}
 
@@ -864,23 +871,50 @@ func (a *Adapter) Connect(ctx context.Context) error {
 
 		// Handle pairing loop in background
 		go func() {
+			paired := false
 			for evt := range qrChan {
 				switch evt.Event {
 				case "code":
 					a.renderQRInTerminal(evt.Code)
 				case "success":
-					fmt.Println("\n Successfully authenticated with WhatsApp!")
-					a.setStatus(domain.StatusConnected)
+					paired = true
+					fmt.Println("\n[*] Successfully authenticated with WhatsApp! Completing session handshake...")
+					a.setStatus(domain.StatusConnecting)
 				case "timeout":
-					fmt.Println("\n QR code pairing timed out. Restart watui to try again.")
+					fmt.Println("\n[!] QR code pairing timed out. Restart watui to try again.")
+					a.setStatus(domain.StatusDisconnected)
+				case "err-client-outdated":
+					fmt.Println("\n[!] WhatsApp client version is outdated. Please update watui and try again.")
+					a.setStatus(domain.StatusDisconnected)
+				case "err-scanned-without-multidevice":
+					fmt.Println("\n[!] Please enable multi-device in WhatsApp on your phone and try again.")
+					a.setStatus(domain.StatusDisconnected)
+				case "error", "err-unexpected-state":
+					if evt.Error != nil {
+						fmt.Printf("\n[!] QR pairing error: %v\n", evt.Error)
+					} else {
+						fmt.Println("\n[!] QR pairing failed due to an unexpected state. Please try again.")
+					}
 					a.setStatus(domain.StatusDisconnected)
 				}
 			}
+			if !paired && !a.IsLoggedIn() {
+				a.setStatus(domain.StatusDisconnected)
+			}
 		}()
 	} else {
+		if a.client.IsConnected() {
+			a.setStatus(domain.StatusConnected)
+			return nil
+		}
+		a.setStatus(domain.StatusConnecting)
 		// Session already exists in SQLite, connect directly
 		err := a.client.Connect()
 		if err != nil {
+			if errors.Is(err, whatsmeow.ErrAlreadyConnected) {
+				a.setStatus(domain.StatusConnected)
+				return nil
+			}
 			a.setStatus(domain.StatusDisconnected)
 			return fmt.Errorf("failed to connect with existing session: %w", err)
 		}
@@ -1082,10 +1116,38 @@ func (a *Adapter) ResolvePhoneToLID(phoneUser string) string {
 	return lid
 }
 
+func (a *Adapter) scheduleAppStateReload() {
+	if !a.stateReloadPending.CompareAndSwap(false, true) {
+		return
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		timer := time.NewTimer(250 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			a.stateReloadPending.Store(false)
+			return
+		case <-timer.C:
+		}
+		a.stateReloadPending.Store(false)
+		a.loadArchivedChats()
+		a.loadMutedChats()
+		a.loadEphemeralChats()
+		a.refreshContactsCache(ctx)
+	}()
+}
+
 func (a *Adapter) loadArchivedChats() {
 	if a.localDB == nil {
 		return
 	}
+	a.archivedLoadMu.Lock()
+	defer a.archivedLoadMu.Unlock()
+
 	rows, err := a.localDB.Query("SELECT chat_jid FROM whatsmeow_chat_settings WHERE archived = 1")
 	if err != nil {
 		return
@@ -1125,23 +1187,32 @@ func (a *Adapter) loadArchivedChats() {
 	a.lidMapMu.RUnlock()
 	_ = rows.Err()
 
+	type archiveChange struct {
+		chatID   string
+		archived bool
+	}
+	var changes []archiveChange
+
 	a.archivedMu.Lock()
 	oldArchived := a.archivedChats
 	a.archivedChats = archived
-	a.archivedMu.Unlock()
-
-	// Notify any status changes discovered during load/sync
 	if oldArchived != nil {
 		for cID := range oldArchived {
 			if !archived[cID] {
-				a.notifyChatArchived(cID, false)
+				changes = append(changes, archiveChange{chatID: cID, archived: false})
 			}
 		}
 		for cID := range archived {
 			if !oldArchived[cID] {
-				a.notifyChatArchived(cID, true)
+				changes = append(changes, archiveChange{chatID: cID, archived: true})
 			}
 		}
+	}
+	a.archivedMu.Unlock()
+
+	// Notify any status changes discovered during load/sync outside the map lock.
+	for _, ch := range changes {
+		a.notifyChatArchived(ch.chatID, ch.archived)
 	}
 }
 
@@ -1335,6 +1406,9 @@ func (a *Adapter) loadMutedChats() {
 	if a.localDB == nil {
 		return
 	}
+	a.mutedLoadMu.Lock()
+	defer a.mutedLoadMu.Unlock()
+
 	rows, err := a.localDB.Query("SELECT chat_jid, muted_until FROM whatsmeow_chat_settings WHERE muted_until < 0 OR muted_until > ?", time.Now().Unix())
 	if err != nil {
 		return
@@ -1488,6 +1562,9 @@ func (a *Adapter) loadEphemeralChats() {
 	if a.localDB == nil {
 		return
 	}
+	a.ephemeralLoadMu.Lock()
+	defer a.ephemeralLoadMu.Unlock()
+
 	// 1. Load from watui_chat_ephemeral
 	rows, err := a.localDB.Query("SELECT chat_id, timer, setting_timestamp FROM watui_chat_ephemeral WHERE timer > 0")
 	if err == nil {
@@ -3815,13 +3892,9 @@ func (a *Adapter) handleEvent(rawEvt interface{}) {
 		}()
 
 	case *events.PairSuccess:
-		a.setStatus(domain.StatusConnected)
-		go func() {
-			a.loadArchivedChats()
-			a.loadMutedChats()
-			a.loadEphemeralChats()
-			go a.refreshContactsCache(a.ctx)
-		}()
+		// WhatsApp sends a 515 stream restart immediately after PairSuccess;
+		// wait for the post-restart *events.Connected before marking Connected or syncing.
+		a.setStatus(domain.StatusConnecting)
 
 	case *events.Disconnected:
 		a.setStatus(domain.StatusDisconnected)
@@ -3830,19 +3903,13 @@ func (a *Adapter) handleEvent(rawEvt interface{}) {
 		if !a.IsLoggedIn() {
 			return
 		}
-		go a.loadArchivedChats()
-		go a.loadMutedChats()
-		go a.loadEphemeralChats()
-		go a.refreshContactsCache(a.ctx)
+		a.scheduleAppStateReload()
 
 	case *events.AppStateSyncComplete:
 		if !a.IsLoggedIn() {
 			return
 		}
-		go a.loadArchivedChats()
-		go a.loadMutedChats()
-		go a.loadEphemeralChats()
-		go a.refreshContactsCache(a.ctx)
+		a.scheduleAppStateReload()
 
 	case *events.AppStateSyncError:
 		if !a.IsLoggedIn() {
@@ -3947,8 +4014,6 @@ func (a *Adapter) handleEvent(rawEvt interface{}) {
 					}
 				}
 			}
-
-			go a.refreshContactsCache(a.ctx)
 		}
 
 	case *events.Mute:
