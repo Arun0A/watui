@@ -4130,6 +4130,91 @@ func TestClipboardPasteHandling(t *testing.T) {
 	}
 }
 
+func TestClipboardPasteMultilineCRLF(t *testing.T) {
+	adapter := &mockAdapter{}
+	model := NewModel(context.Background(), adapter)
+	model.activeChatID = "123456@s.whatsapp.net"
+	model.activeName = "Alice"
+	model.view = ViewChat
+	model.width = 80
+	model.height = 24
+	model.input.Focus()
+
+	origFunc := readClipboardFunc
+	defer func() { readClipboardFunc = origFunc }()
+
+	// 1. Alt+V with Windows CRLF multi-line text must not insert extra blank lines
+	readClipboardFunc = func(ctx context.Context) (*ClipboardItem, error) {
+		return &ClipboardItem{
+			IsMedia: false,
+			Text:    "Hello\r\nWorld",
+		}, nil
+	}
+	cmd := model.updateChat(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}, Alt: true})
+	if cmd == nil {
+		t.Fatalf("Expected non-nil cmd for alt+v")
+	}
+	model.Update(cmd())
+
+	if got := model.input.Value(); got != "Hello\nWorld" {
+		t.Errorf("Expected %q without extra newline, got %q", "Hello\nWorld", got)
+	}
+	if lc := model.input.LineCount(); lc != 2 {
+		t.Errorf("Expected LineCount 2, got %d", lc)
+	}
+
+	// 2. Intentional blank line in CRLF text is preserved as a single blank line
+	model.input.Reset()
+	readClipboardFunc = func(ctx context.Context) (*ClipboardItem, error) {
+		return &ClipboardItem{
+			IsMedia: false,
+			Text:    "Line 1\r\n\r\nLine 3",
+		}, nil
+	}
+	cmd = model.updateChat(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}, Alt: true})
+	if cmd == nil {
+		t.Fatalf("Expected non-nil cmd for alt+v")
+	}
+	model.Update(cmd())
+
+	if got := model.input.Value(); got != "Line 1\n\nLine 3" {
+		t.Errorf("Expected %q, got %q", "Line 1\n\nLine 3", got)
+	}
+	if lc := model.input.LineCount(); lc != 3 {
+		t.Errorf("Expected LineCount 3, got %d", lc)
+	}
+
+	// 3. Alt+V from message hover mode with CRLF text
+	model.input.Reset()
+	model.activeMsgs = []domain.Message{{ID: "m1", Body: "First", Type: domain.MessageTypeText}}
+	model.selectedMsgIdx = 0
+	model.input.Blur()
+	readClipboardFunc = func(ctx context.Context) (*ClipboardItem, error) {
+		return &ClipboardItem{
+			IsMedia: false,
+			Text:    "First\r\nSecond\r\nThird",
+		}, nil
+	}
+	cmd = model.updateChat(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}, Alt: true})
+	if cmd == nil {
+		t.Fatalf("Expected non-nil cmd for alt+v in hover mode")
+	}
+	model.Update(cmd())
+
+	if got := model.input.Value(); got != "First\nSecond\nThird" {
+		t.Errorf("Expected %q, got %q", "First\nSecond\nThird", got)
+	}
+
+	// 4. Bracketed paste KeyMsg with CRLF runes
+	model.input.Reset()
+	model.selectedMsgIdx = -1
+	model.input.Focus()
+	model.updateChat(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("Hello\r\nWorld"), Paste: true})
+	if got := model.input.Value(); got != "Hello\nWorld" {
+		t.Errorf("Expected bracketed paste %q without extra newline, got %q", "Hello\nWorld", got)
+	}
+}
+
 func TestCleanupOnExitClearsClipboardCache(t *testing.T) {
 	adapter := &mockAdapter{}
 	model := NewModel(context.Background(), adapter)

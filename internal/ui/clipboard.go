@@ -366,6 +366,16 @@ func readImageFromCLI(ctx context.Context) ([]byte, error) {
 	return nil, errors.New("no image on clipboard")
 }
 
+// normalizeLineEndings converts CRLF and standalone CR line endings to LF so
+// multi-line text does not produce extra blank lines in bubbles/textarea.
+func normalizeLineEndings(s string) string {
+	if !strings.ContainsRune(s, '\r') {
+		return s
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
 // ReadClipboard inspects the system clipboard for files, images, or text.
 func ReadClipboard(ctx context.Context) (*ClipboardItem, error) {
 	// 1. Check for files (e.g. copied from file managers like Nautilus, Dolphin, Explorer, Finder)
@@ -417,6 +427,8 @@ func ReadClipboard(ctx context.Context) (*ClipboardItem, error) {
 			text = t
 		}
 	}
+
+	text = normalizeLineEndings(text)
 
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {

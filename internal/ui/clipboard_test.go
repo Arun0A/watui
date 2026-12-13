@@ -179,3 +179,27 @@ func TestClearSystemClipboard(t *testing.T) {
 		t.Errorf("ClearSystemClipboard failed: %v", err)
 	}
 }
+
+func TestNormalizeLineEndings(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "empty", in: "", want: ""},
+		{name: "single line", in: "Hello world", want: "Hello world"},
+		{name: "lf unchanged", in: "Hello\nWorld", want: "Hello\nWorld"},
+		{name: "crlf to lf", in: "Hello\r\nWorld", want: "Hello\nWorld"},
+		{name: "multi crlf", in: "Line 1\r\nLine 2\r\nLine 3", want: "Line 1\nLine 2\nLine 3"},
+		{name: "intentional blank line crlf", in: "Hello\r\n\r\nWorld", want: "Hello\n\nWorld"},
+		{name: "standalone cr to lf", in: "Hello\rWorld", want: "Hello\nWorld"},
+		{name: "mixed line endings", in: "A\r\nB\rC\nD", want: "A\nB\nC\nD"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeLineEndings(tc.in); got != tc.want {
+				t.Errorf("normalizeLineEndings(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
