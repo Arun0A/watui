@@ -4854,6 +4854,8 @@ func (m *Model) renderUnreadListView() []string {
 		statusText = fmt.Sprintf("archived (%d chats) · [a/Esc] back to unreads", len(m.chatOrder))
 	} else if m.status == domain.StatusConnected {
 		statusText = fmt.Sprintf("connected · %d unread", unreadCount)
+	} else if m.status == domain.StatusClientOutdated {
+		statusText = "client outdated · update watui"
 	}
 	if !m.showArchived && archivedCount > 0 {
 		statusText += fmt.Sprintf(" · [a] %d archived", archivedCount)

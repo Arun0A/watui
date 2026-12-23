@@ -885,7 +885,8 @@ func (a *Adapter) Connect(ctx context.Context) error {
 					a.setStatus(domain.StatusDisconnected)
 				case "err-client-outdated":
 					fmt.Println("\n[!] WhatsApp client version is outdated. Please update watui and try again.")
-					a.setStatus(domain.StatusDisconnected)
+					a.setStatus(domain.StatusClientOutdated)
+					return
 				case "err-scanned-without-multidevice":
 					fmt.Println("\n[!] Please enable multi-device in WhatsApp on your phone and try again.")
 					a.setStatus(domain.StatusDisconnected)
@@ -3898,6 +3899,9 @@ func (a *Adapter) handleEvent(rawEvt interface{}) {
 
 	case *events.Disconnected:
 		a.setStatus(domain.StatusDisconnected)
+
+	case *events.ClientOutdated:
+		a.setStatus(domain.StatusClientOutdated)
 
 	case *events.AppState:
 		if !a.IsLoggedIn() {

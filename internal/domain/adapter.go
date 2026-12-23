@@ -10,11 +10,12 @@ import (
 type ConnectionStatus string
 
 const (
-	StatusDisconnected ConnectionStatus = "disconnected"
-	StatusConnecting   ConnectionStatus = "connecting"
-	StatusWaitingQR    ConnectionStatus = "waiting_qr"
-	StatusConnected    ConnectionStatus = "connected"
-	StatusLoggedOut    ConnectionStatus = "logged_out"
+	StatusDisconnected   ConnectionStatus = "disconnected"
+	StatusConnecting     ConnectionStatus = "connecting"
+	StatusWaitingQR      ConnectionStatus = "waiting_qr"
+	StatusConnected      ConnectionStatus = "connected"
+	StatusLoggedOut      ConnectionStatus = "logged_out"
+	StatusClientOutdated ConnectionStatus = "client_outdated"
 )
 
 // MessageHandler is a callback function for newly arrived or decrypted messages.

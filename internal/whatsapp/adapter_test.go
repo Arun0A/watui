@@ -10,6 +10,7 @@ import (
 	"image/gif"
 	"image/png"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -1082,6 +1083,81 @@ func TestRevokeMessagePersistenceAndNotification(t *testing.T) {
 	}
 }
 
+func TestIncomingEditAndRevokeSurviveDatabaseReopen(t *testing.T) {
+	ctx := context.Background()
+	cfg := Config{
+		DBPath: filepath.Join(t.TempDir(), "watui.db"),
+		AppConfig: &config.Config{
+			PersistChatHistory:   proto.Bool(true),
+			CycleMsgCountPerChat: 30,
+		},
+	}
+	adapter, err := NewAdapter(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adapter.Disconnect()
+
+	chat := types.NewJID("15550001111", types.DefaultUserServer)
+	now := time.Now()
+	dispatch := func(id string, timestamp time.Time, raw *waE2E.Message) {
+		evt := &events.Message{
+			Info: types.MessageInfo{
+				ID: id,
+				MessageSource: types.MessageSource{
+					Chat:   chat,
+					Sender: chat,
+				},
+				PushName:  "Test contact",
+				Timestamp: timestamp,
+			},
+			RawMessage: raw,
+		}
+		adapter.handleEvent(evt.UnwrapRaw())
+	}
+	dispatch("deleted", now.Add(-3*time.Minute), &waE2E.Message{Conversation: proto.String("Text before deletion")})
+	dispatch("edited", now.Add(-2*time.Minute), &waE2E.Message{Conversation: proto.String("Text before edit")})
+	dispatch("revoke-event", now.Add(-time.Minute), &waE2E.Message{
+		ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+			Key:  &waCommon.MessageKey{ID: proto.String("deleted")},
+		},
+	})
+	dispatch("edited", now, &waE2E.Message{
+		EditedMessage: &waE2E.FutureProofMessage{Message: &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+				Key:           &waCommon.MessageKey{ID: proto.String("edited"), RemoteJID: proto.String(chat.String())},
+				EditedMessage: &waE2E.Message{Conversation: proto.String("Text after edit")},
+			},
+		}},
+	})
+	adapter.Disconnect()
+
+	reopened, err := NewAdapter(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Disconnect()
+	history, err := reopened.GetChatHistory(ctx, chat.String(), 30, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 3 {
+		t.Fatalf("expected three messages in reloaded history, got %+v", history)
+	}
+	deleted, edited, editNotice := history[0], history[1], history[2]
+	if deleted.ID != "deleted" || !deleted.IsRevoke || deleted.Body != "Text before deletion" {
+		t.Errorf("deleted message was not preserved: %+v", deleted)
+	}
+	if edited.ID != "edited" || edited.Body != "Text after edit" {
+		t.Errorf("edited message was not updated: %+v", edited)
+	}
+	if !editNotice.IsEdit || editNotice.QuotedID != "edited" || editNotice.QuotedText != "Text before edit" || editNotice.Body != "Text after edit" {
+		t.Errorf("original edit text was not preserved: %+v", editNotice)
+	}
+}
+
 func TestExtractEditDetailsSecretEncryptedMessage(t *testing.T) {
 	adapter := &Adapter{}
 
@@ -1991,5 +2067,18 @@ func TestPairSuccessWaitsForConnected(t *testing.T) {
 	}
 	if len(statuses) == 0 || statuses[len(statuses)-1] != domain.StatusConnecting {
 		t.Fatalf("expected last status notification to be StatusConnecting, got %v", statuses)
+	}
+}
+
+func TestClientOutdatedUpdatesConnectionStatus(t *testing.T) {
+	adapter := &Adapter{currentStatus: domain.StatusConnecting}
+	var status domain.ConnectionStatus
+	adapter.OnStatus(func(s domain.ConnectionStatus) {
+		status = s
+	})
+
+	adapter.handleEvent(&events.ClientOutdated{})
+	if status != domain.StatusClientOutdated || adapter.currentStatus != domain.StatusClientOutdated {
+		t.Fatalf("expected client outdated status, got notification %q and adapter status %q", status, adapter.currentStatus)
 	}
 }
