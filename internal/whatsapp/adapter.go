@@ -872,6 +872,7 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		// Handle pairing loop in background
 		go func() {
 			paired := false
+			failurePrinted := false
 			for evt := range qrChan {
 				switch evt.Event {
 				case "code":
@@ -881,24 +882,30 @@ func (a *Adapter) Connect(ctx context.Context) error {
 					fmt.Println("\n[*] Successfully authenticated with WhatsApp! Completing session handshake...")
 					a.setStatus(domain.StatusConnecting)
 				case "timeout":
-					fmt.Println("\n[!] QR code pairing timed out. Restart watui to try again.")
+					fmt.Fprintln(os.Stderr, "\n[!] QR code pairing timed out. Restart watui to try again.")
+					failurePrinted = true
 					a.setStatus(domain.StatusDisconnected)
 				case "err-client-outdated":
-					fmt.Println("\n[!] WhatsApp client version is outdated. Please update watui and try again.")
-					a.setStatus(domain.StatusDisconnected)
+					a.setStatus(domain.StatusClientOutdated)
+					return
 				case "err-scanned-without-multidevice":
-					fmt.Println("\n[!] Please enable multi-device in WhatsApp on your phone and try again.")
+					fmt.Fprintln(os.Stderr, "\n[!] Please enable multi-device in WhatsApp on your phone and try again.")
+					failurePrinted = true
 					a.setStatus(domain.StatusDisconnected)
 				case "error", "err-unexpected-state":
 					if evt.Error != nil {
-						fmt.Printf("\n[!] QR pairing error: %v\n", evt.Error)
+						fmt.Fprintf(os.Stderr, "\n[!] QR pairing error: %v\n", evt.Error)
 					} else {
-						fmt.Println("\n[!] QR pairing failed due to an unexpected state. Please try again.")
+						fmt.Fprintln(os.Stderr, "\n[!] QR pairing failed due to an unexpected state. Please try again.")
 					}
+					failurePrinted = true
 					a.setStatus(domain.StatusDisconnected)
 				}
 			}
 			if !paired && !a.IsLoggedIn() {
+				if !failurePrinted {
+					fmt.Fprintln(os.Stderr, "\n[!] QR pairing disconnected unexpectedly. Please restart watui to try again.")
+				}
 				a.setStatus(domain.StatusDisconnected)
 			}
 		}()
@@ -3898,6 +3905,9 @@ func (a *Adapter) handleEvent(rawEvt interface{}) {
 
 	case *events.Disconnected:
 		a.setStatus(domain.StatusDisconnected)
+
+	case *events.ClientOutdated:
+		a.setStatus(domain.StatusClientOutdated)
 
 	case *events.AppState:
 		if !a.IsLoggedIn() {

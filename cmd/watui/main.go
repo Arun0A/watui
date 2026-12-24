@@ -337,7 +337,7 @@ func main() {
 			fmt.Println("[*] Generating pairing QR code...")
 
 			connectedChan := make(chan struct{})
-			failedChan := make(chan struct{})
+			failedChan := make(chan string, 1)
 			var sawPairingAttempt atomic.Bool
 			adapter.OnStatus(func(status domain.ConnectionStatus) {
 				switch status {
@@ -351,12 +351,16 @@ func main() {
 							close(connectedChan)
 						}
 					}
+				case domain.StatusClientOutdated:
+					select {
+					case failedChan <- "WhatsApp client version is outdated. Please update watui and try again.":
+					default:
+					}
 				case domain.StatusDisconnected:
 					if sawPairingAttempt.Load() && !adapter.IsLoggedIn() {
 						select {
-						case <-failedChan:
+						case failedChan <- "":
 						default:
-							close(failedChan)
 						}
 					}
 				}
@@ -372,8 +376,10 @@ func main() {
 			case <-connectedChan:
 				fmt.Println("[*] Pairing and session handshake complete! Launching...")
 				alreadyConnected = true
-			case <-failedChan:
-				fmt.Fprintln(os.Stderr, "[!] QR pairing timed out or failed. Please restart watui to try again.")
+			case reason := <-failedChan:
+				if reason != "" {
+					fmt.Fprintf(os.Stderr, "\n[!] %s\n", reason)
+				}
 				adapter.Disconnect()
 				os.Exit(1)
 			case <-sigChan:
