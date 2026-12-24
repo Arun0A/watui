@@ -17,7 +17,7 @@
 
           subPackages = [ "cmd/watui" ];
 
-          vendorHash = "sha256-6Jq983mCso4luOdCZ68AQ28npxtznbKtPOKlToSCWAg=";
+          vendorHash = "sha256-u+rAqTQyt6s2XzmgrtoZa7LO6iy+jiB7baCdmAZE8bU=";
 
           env.CGO_ENABLED = 1;
           doCheck = false;
