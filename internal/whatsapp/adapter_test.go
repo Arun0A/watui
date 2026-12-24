@@ -1156,6 +1156,23 @@ func TestIncomingEditAndRevokeSurviveDatabaseReopen(t *testing.T) {
 	if !editNotice.IsEdit || editNotice.QuotedID != "edited" || editNotice.QuotedText != "Text before edit" || editNotice.Body != "Text after edit" {
 		t.Errorf("original edit text was not preserved: %+v", editNotice)
 	}
+
+	unreads, err := reopened.GetUnreadMessages(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unreads) != 3 {
+		t.Fatalf("expected three messages in reloaded unreads, got %+v", unreads)
+	}
+	if unreads[0].ID != "deleted" || !unreads[0].IsRevoke || unreads[0].Body != "Text before deletion" {
+		t.Errorf("deleted unread message was not preserved: %+v", unreads[0])
+	}
+	if unreads[1].ID != "edited" || unreads[1].Body != "Text after edit" {
+		t.Errorf("edited unread message was not updated: %+v", unreads[1])
+	}
+	if !unreads[2].IsEdit || unreads[2].QuotedID != "edited" || unreads[2].QuotedText != "Text before edit" || unreads[2].Body != "Text after edit" {
+		t.Errorf("original unread edit text was not preserved: %+v", unreads[2])
+	}
 }
 
 func TestExtractEditDetailsSecretEncryptedMessage(t *testing.T) {
