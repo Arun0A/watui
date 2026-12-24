@@ -10,9 +10,9 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs { inherit system; };
-        watui = pkgs.buildGoModule {
+        watui = pkgs.buildGoModule rec {
           pname = "watui";
-          version = "0.1.0";
+          version = "0.4.0";
           src = ./.;
 
           subPackages = [ "cmd/watui" ];
@@ -21,6 +21,12 @@
 
           env.CGO_ENABLED = 1;
           doCheck = false;
+
+          ldflags = [
+            "-s"
+            "-w"
+            "-X watui/internal/version.Version=${version}"
+          ];
 
           nativeBuildInputs = with pkgs; [
             pkg-config
