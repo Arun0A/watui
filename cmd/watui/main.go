@@ -359,7 +359,7 @@ func main() {
 				case domain.StatusDisconnected:
 					if sawPairingAttempt.Load() && !adapter.IsLoggedIn() {
 						select {
-						case failedChan <- "QR pairing timed out or failed. Please restart watui to try again.":
+						case failedChan <- "":
 						default:
 						}
 					}
@@ -377,7 +377,9 @@ func main() {
 				fmt.Println("[*] Pairing and session handshake complete! Launching...")
 				alreadyConnected = true
 			case reason := <-failedChan:
-				fmt.Fprintf(os.Stderr, "[!] %s\n", reason)
+				if reason != "" {
+					fmt.Fprintf(os.Stderr, "\n[!] %s\n", reason)
+				}
 				adapter.Disconnect()
 				os.Exit(1)
 			case <-sigChan:
