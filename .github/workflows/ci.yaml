@@ -119,7 +119,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest ]
+        # ubuntu-24.04-arm provides native ARM64 Linux execution on public repos
+        os: [ ubuntu-latest, ubuntu-24.04-arm ]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
@@ -144,12 +145,48 @@ jobs:
   # 4. Build & Smoke Test
   # -------------------------------------------------------------
   build:
-    name: Build & Smoke Test (${{ matrix.os }})
+    name: Build & Smoke Test (${{ matrix.target }})
     needs: test
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest, windows-latest ]
+        include:
+          - os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            target: linux-amd64
+            binary_name: watui
+            smoke_test: true
+          - os: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            target: linux-arm64
+            binary_name: watui
+            smoke_test: true
+          - os: windows-latest
+            goos: windows
+            goarch: amd64
+            target: windows-amd64
+            binary_name: watui.exe
+            smoke_test: true
+          - os: ubuntu-latest
+            goos: darwin
+            goarch: amd64
+            target: darwin-amd64
+            binary_name: watui
+            use_zig: true
+            zig_target: x86_64-macos
+            macos_sdk: true
+            smoke_test: false
+          - os: ubuntu-latest
+            goos: darwin
+            goarch: arm64
+            target: darwin-arm64
+            binary_name: watui
+            use_zig: true
+            zig_target: aarch64-macos
+            macos_sdk: true
+            smoke_test: false
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
@@ -161,17 +198,51 @@ jobs:
           go-version-file: 'go.mod'
           cache: true
 
+      - name: Set up Zig for cross-compilation
+        if: matrix.use_zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Download macOS SDK
+        if: matrix.macos_sdk
+        shell: bash
+        run: |
+          SDK_DIR="${{ runner.temp }}/macos-sdk"
+          mkdir -p "$SDK_DIR"
+          curl -fsSL --retry 3 -o "$SDK_DIR/MacOSX15.5.sdk.tar.xz" \
+            https://github.com/joseluisq/macosx-sdks/releases/download/15.5/MacOSX15.5.sdk.tar.xz
+          tar -xf "$SDK_DIR/MacOSX15.5.sdk.tar.xz" -C "$SDK_DIR"
+          echo "MACOS_SDK=$SDK_DIR/MacOSX15.5.sdk" >> "$GITHUB_ENV"
+
       - name: Build binary
         shell: bash
         run: |
-          CGO_ENABLED=1 go build -v -o watui ./cmd/watui
+          export CGO_ENABLED=1
+          export GOOS="${{ matrix.goos }}"
+          export GOARCH="${{ matrix.goarch }}"
+          LDFLAGS=""
+          if [ "${{ matrix.use_zig }}" = "true" ]; then
+            if [ "${{ matrix.macos_sdk }}" = "true" ]; then
+              SDK="${MACOS_SDK}"
+              export CC="zig cc -target ${{ matrix.zig_target }} -isysroot ${SDK} -F${SDK}/System/Library/Frameworks -L${SDK}/usr/lib"
+              export CXX="zig c++ -target ${{ matrix.zig_target }} -isysroot ${SDK} -F${SDK}/System/Library/Frameworks -L${SDK}/usr/lib"
+              # Omit DWARF so Go's linker does not invoke macOS-only dsymutil on Linux
+              LDFLAGS="-s -w"
+            else
+              export CC="zig cc -target ${{ matrix.zig_target }}"
+              export CXX="zig c++ -target ${{ matrix.zig_target }}"
+            fi
+          fi
+          go build -v -trimpath -ldflags="${LDFLAGS}" -o "${{ matrix.binary_name }}" ./cmd/watui
 
       - name: Smoke test CLI
         shell: bash
         run: |
-          EXE="./watui"
-          if [ -f "./watui.exe" ]; then
-            EXE="./watui.exe"
+          EXE="./${{ matrix.binary_name }}"
+          if [ "${{ matrix.smoke_test }}" = "true" ]; then
+            "$EXE" --help
+            "$EXE" --version
+          else
+            file "$EXE"
           fi
-          $EXE --help
-          $EXE --version

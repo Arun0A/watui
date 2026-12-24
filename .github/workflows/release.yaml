@@ -120,18 +120,24 @@ jobs:
             ext: tar.gz
             use_zig: true
             zig_target: aarch64-linux-gnu
-          - os: macos-latest
+          - os: ubuntu-latest
             goos: darwin
             goarch: amd64
             target: darwin-amd64
             binary_name: watui
             ext: tar.gz
-          - os: macos-latest
+            use_zig: true
+            zig_target: x86_64-macos
+            macos_sdk: true
+          - os: ubuntu-latest
             goos: darwin
             goarch: arm64
             target: darwin-arm64
             binary_name: watui
             ext: tar.gz
+            use_zig: true
+            zig_target: aarch64-macos
+            macos_sdk: true
           - os: windows-latest
             goos: windows
             goarch: amd64
@@ -163,7 +169,18 @@ jobs:
         if: matrix.use_zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.13.0
+          version: 0.16.0
+
+      - name: Download macOS SDK
+        if: matrix.macos_sdk
+        shell: bash
+        run: |
+          SDK_DIR="${{ runner.temp }}/macos-sdk"
+          mkdir -p "$SDK_DIR"
+          curl -fsSL --retry 3 -o "$SDK_DIR/MacOSX15.5.sdk.tar.xz" \
+            https://github.com/joseluisq/macosx-sdks/releases/download/15.5/MacOSX15.5.sdk.tar.xz
+          tar -xf "$SDK_DIR/MacOSX15.5.sdk.tar.xz" -C "$SDK_DIR"
+          echo "MACOS_SDK=$SDK_DIR/MacOSX15.5.sdk" >> "$GITHUB_ENV"
 
       - name: Build binary
         shell: bash
@@ -173,8 +190,14 @@ jobs:
           export GOOS="${{ matrix.goos }}"
           export GOARCH="${{ matrix.goarch }}"
           if [ "${{ matrix.use_zig }}" = "true" ]; then
-            export CC="zig cc -target ${{ matrix.zig_target }}"
-            export CXX="zig c++ -target ${{ matrix.zig_target }}"
+            if [ "${{ matrix.macos_sdk }}" = "true" ]; then
+              SDK="${MACOS_SDK}"
+              export CC="zig cc -target ${{ matrix.zig_target }} -isysroot ${SDK} -F${SDK}/System/Library/Frameworks -L${SDK}/usr/lib"
+              export CXX="zig c++ -target ${{ matrix.zig_target }} -isysroot ${SDK} -F${SDK}/System/Library/Frameworks -L${SDK}/usr/lib"
+            else
+              export CC="zig cc -target ${{ matrix.zig_target }}"
+              export CXX="zig c++ -target ${{ matrix.zig_target }}"
+            fi
           fi
           go build -trimpath -ldflags="-s -w -X watui/internal/version.Version=${VERSION}" -o "${{ matrix.binary_name }}" ./cmd/watui
 
@@ -182,7 +205,7 @@ jobs:
       # Linux Packaging (.tar.gz)
       # -----------------------------------------------------------
       - name: Package Linux Archive
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.goos == 'linux'
         run: |
           PKG_NAME="watui-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}"
           mkdir -p "$PKG_NAME"
@@ -194,7 +217,7 @@ jobs:
       # macOS Packaging (.tar.gz)
       # -----------------------------------------------------------
       - name: Package macOS Archive
-        if: matrix.os == 'macos-latest'
+        if: matrix.goos == 'darwin'
         run: |
           PKG_NAME="watui-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}"
           mkdir -p "$PKG_NAME"
@@ -206,7 +229,7 @@ jobs:
       # Windows Packaging (Portable .zip)
       # -----------------------------------------------------------
       - name: Package Windows Archive
-        if: matrix.os == 'windows-latest'
+        if: matrix.goos == 'windows'
         shell: bash
         run: |
           # Windows Portable Package: contains binary + default watui.yaml & example files (runs self-contained in folder)
