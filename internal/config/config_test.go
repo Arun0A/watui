@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -983,5 +984,350 @@ func TestDisplayEmojiConfig(t *testing.T) {
 	}
 	if !loaded.IsDisplayEmojiText() {
 		t.Errorf("Expected loaded config to have IsDisplayEmojiText true")
+	}
+}
+
+func assertPureLineEnding(t *testing.T, data []byte, wantCRLF bool) {
+	t.Helper()
+	if wantCRLF {
+		// Every \n must be preceded by \r
+		for i, b := range data {
+			if b == '\n' && (i == 0 || data[i-1] != '\r') {
+				t.Errorf("expected pure CRLF, found bare LF at byte %d in %q", i, string(data))
+				return
+			}
+			if b == '\r' && (i+1 >= len(data) || data[i+1] != '\n') {
+				t.Errorf("expected pure CRLF, found bare CR at byte %d in %q", i, string(data))
+				return
+			}
+		}
+	} else {
+		if bytes.Contains(data, []byte("\r")) {
+			t.Errorf("expected pure LF, found CR in %q", string(data))
+		}
+	}
+}
+
+func TestConfigPreservesSequenceIndentation(t *testing.T) {
+	cases := []struct {
+		name       string
+		initial    string
+		addID      string
+		wantIndent string
+	}{
+		{
+			name:       "zero-space indent pin",
+			initial:    "pin:\n- \"alice@s.whatsapp.net\"\n",
+			addID:      "bob@s.whatsapp.net",
+			wantIndent: "",
+		},
+		{
+			name:       "four-space indent pin",
+			initial:    "pin:\n    - \"alice@s.whatsapp.net\"\n",
+			addID:      "bob@s.whatsapp.net",
+			wantIndent: "    ",
+		},
+		{
+			name:       "indent detected past comment and blank line",
+			initial:    "pin:\n\n# existing pins\n    - \"alice@s.whatsapp.net\"\n",
+			addID:      "bob@s.whatsapp.net",
+			wantIndent: "    ",
+		},
+		{
+			name:       "zero-space indent mute",
+			initial:    "mute:\n- \"alice@s.whatsapp.net\"\n",
+			addID:      "bob@s.whatsapp.net",
+			wantIndent: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			cfgFile := filepath.Join(tmpDir, "watui.yml")
+			if err := os.WriteFile(cfgFile, []byte(tc.initial), 0644); err != nil {
+				t.Fatalf("write err: %v", err)
+			}
+
+			cfg, err := Load(cfgFile)
+			if err != nil {
+				t.Fatalf("load err: %v", err)
+			}
+
+			if strings.HasPrefix(tc.initial, "pin:") {
+				if err := cfg.AddPinChat(tc.addID); err != nil {
+					t.Fatalf("AddPinChat err: %v", err)
+				}
+			} else {
+				if err := cfg.AddMuteChat(tc.addID); err != nil {
+					t.Fatalf("AddMuteChat err: %v", err)
+				}
+			}
+
+			data, err := os.ReadFile(cfgFile)
+			if err != nil {
+				t.Fatalf("read err: %v", err)
+			}
+			wantLine := tc.wantIndent + "- \"" + tc.addID + "\""
+			if !strings.Contains(string(data), "\n"+wantLine+"\n") {
+				t.Errorf("expected line %q in:\n%s", wantLine, string(data))
+			}
+
+			reloaded, err := Load(cfgFile)
+			if err != nil {
+				t.Fatalf("updated YAML failed to parse: %v\ncontent:\n%s", err, string(data))
+			}
+			if strings.HasPrefix(tc.initial, "pin:") {
+				if !reloaded.IsPinned(tc.addID) || !reloaded.IsPinned("alice@s.whatsapp.net") {
+					t.Errorf("expected both pins present after reload, got %v", reloaded.GetPinned())
+				}
+			} else {
+				if !reloaded.IsMuted(tc.addID) || !reloaded.IsMuted("alice@s.whatsapp.net") {
+					t.Errorf("expected both mutes present after reload, got %v", reloaded.GetMuted())
+				}
+			}
+		})
+	}
+}
+
+func TestConfigFlowSequencesAndDocMarkers(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. Empty flow sequence: pin: []
+	emptyFlow := filepath.Join(tmpDir, "empty_flow.yml")
+	if err := os.WriteFile(emptyFlow, []byte("pin: []\n"), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfg1, err := Load(emptyFlow)
+	if err != nil {
+		t.Fatalf("load err: %v", err)
+	}
+	if err := cfg1.AddPinChat("alice@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddPinChat err: %v", err)
+	}
+	reloaded1, err := Load(emptyFlow)
+	if err != nil {
+		t.Fatalf("reload empty_flow err: %v", err)
+	}
+	if !reloaded1.IsPinned("alice@s.whatsapp.net") {
+		t.Errorf("expected alice pinned")
+	}
+
+	// 2. Non-empty flow sequence: mute: ["alice@s.whatsapp.net"]
+	flowFile := filepath.Join(tmpDir, "flow.yml")
+	if err := os.WriteFile(flowFile, []byte("mute: [\"alice@s.whatsapp.net\"] # keep comment\n"), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfg2, err := Load(flowFile)
+	if err != nil {
+		t.Fatalf("load err: %v", err)
+	}
+	if err := cfg2.AddMuteChat("bob@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddMuteChat err: %v", err)
+	}
+	reloaded2, err := Load(flowFile)
+	if err != nil {
+		t.Fatalf("reload flow err: %v", err)
+	}
+	if !reloaded2.IsMuted("alice@s.whatsapp.net") || !reloaded2.IsMuted("bob@s.whatsapp.net") {
+		t.Errorf("expected both muted, got %v", reloaded2.GetMuted())
+	}
+	if err := reloaded2.RemoveMuteChat("alice@s.whatsapp.net"); err != nil {
+		t.Fatalf("RemoveMuteChat err: %v", err)
+	}
+	reloaded2b, err := Load(flowFile)
+	if err != nil {
+		t.Fatalf("reload flow after remove err: %v", err)
+	}
+	if reloaded2b.IsMuted("alice@s.whatsapp.net") || !reloaded2b.IsMuted("bob@s.whatsapp.net") {
+		t.Errorf("expected only bob muted after remove, got %v", reloaded2b.GetMuted())
+	}
+
+	// 3. Leading YAML document marker ---
+	docFile := filepath.Join(tmpDir, "doc.yml")
+	if err := os.WriteFile(docFile, []byte("---\ntheme: dark\n"), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfg3, err := Load(docFile)
+	if err != nil {
+		t.Fatalf("load err: %v", err)
+	}
+	if err := cfg3.AddPinChat("alice@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddPinChat err: %v", err)
+	}
+	reloaded3, err := Load(docFile)
+	if err != nil {
+		t.Fatalf("reload doc err: %v", err)
+	}
+	if !reloaded3.IsPinned("alice@s.whatsapp.net") || reloaded3.Theme != "dark" {
+		t.Errorf("expected alice pinned and theme dark, got pins=%v theme=%q", reloaded3.GetPinned(), reloaded3.Theme)
+	}
+
+	// 4. Inline comment on list item (no duplicate added, properly removed)
+	inlineCommentFile := filepath.Join(tmpDir, "inline_comment.yml")
+	if err := os.WriteFile(inlineCommentFile, []byte("pin:\n  - \"alice@s.whatsapp.net\" # best friend\n"), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfg4, err := Load(inlineCommentFile)
+	if err != nil {
+		t.Fatalf("load err: %v", err)
+	}
+	if err := cfg4.AddPinChat("alice@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddPinChat duplicate err: %v", err)
+	}
+	data4, _ := os.ReadFile(inlineCommentFile)
+	if strings.Count(string(data4), "alice@s.whatsapp.net") != 1 {
+		t.Errorf("expected no duplicate entry, got:\n%s", string(data4))
+	}
+	if err := cfg4.RemovePinChat("alice@s.whatsapp.net"); err != nil {
+		t.Fatalf("RemovePinChat err: %v", err)
+	}
+	reloaded4, err := Load(inlineCommentFile)
+	if err != nil {
+		t.Fatalf("reload inline_comment err: %v", err)
+	}
+	if reloaded4.IsPinned("alice@s.whatsapp.net") {
+		t.Errorf("expected alice unpinned")
+	}
+
+	// 5. muted: alias in AddMuteChat
+	mutedAliasFile := filepath.Join(tmpDir, "muted_alias.yml")
+	if err := os.WriteFile(mutedAliasFile, []byte("muted:\n  - \"alice@s.whatsapp.net\"\n"), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfg5, err := Load(mutedAliasFile)
+	if err != nil {
+		t.Fatalf("load err: %v", err)
+	}
+	if err := cfg5.AddMuteChat("bob@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddMuteChat err: %v", err)
+	}
+	data5, _ := os.ReadFile(mutedAliasFile)
+	if strings.Contains(string(data5), "\nmute:") || strings.HasPrefix(string(data5), "mute:") {
+		t.Errorf("expected bob added to existing muted: section instead of creating mute:, got:\n%s", string(data5))
+	}
+}
+
+func TestConfigLineEndingsPreserved(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. CRLF file stays pure CRLF across add/remove pin & mute
+	crlfFile := filepath.Join(tmpDir, "crlf.yml")
+	crlfContent := "# config\r\ntheme: dark\r\n# pin:\r\n#   - \"old\"\r\n"
+	if err := os.WriteFile(crlfFile, []byte(crlfContent), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfg, err := Load(crlfFile)
+	if err != nil {
+		t.Fatalf("load err: %v", err)
+	}
+
+	if err := cfg.AddPinChat("alice@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddPinChat err: %v", err)
+	}
+	data, _ := os.ReadFile(crlfFile)
+	assertPureLineEnding(t, data, true)
+
+	if err := cfg.AddMuteChat("bob@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddMuteChat err: %v", err)
+	}
+	data, _ = os.ReadFile(crlfFile)
+	assertPureLineEnding(t, data, true)
+
+	if err := cfg.RemovePinChat("alice@s.whatsapp.net"); err != nil {
+		t.Fatalf("RemovePinChat err: %v", err)
+	}
+	data, _ = os.ReadFile(crlfFile)
+	assertPureLineEnding(t, data, true)
+
+	if err := cfg.RemoveMuteChat("bob@s.whatsapp.net"); err != nil {
+		t.Fatalf("RemoveMuteChat err: %v", err)
+	}
+	data, _ = os.ReadFile(crlfFile)
+	assertPureLineEnding(t, data, true)
+
+	if _, err := Load(crlfFile); err != nil {
+		t.Fatalf("reload CRLF file failed: %v", err)
+	}
+
+	// 2. Mixed CRLF/LF file gets normalized to pure CRLF
+	mixedFile := filepath.Join(tmpDir, "mixed.yml")
+	mixedContent := "pin:\r\n  - \"bob@s.whatsapp.net\"\n  - \"alice@s.whatsapp.net\"\r\n"
+	if err := os.WriteFile(mixedFile, []byte(mixedContent), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfgMixed, err := Load(mixedFile)
+	if err != nil {
+		t.Fatalf("load err: %v", err)
+	}
+	if err := cfgMixed.AddPinChat("charlie@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddPinChat err: %v", err)
+	}
+	data, _ = os.ReadFile(mixedFile)
+	assertPureLineEnding(t, data, true)
+
+	// 3. LF file stays pure LF
+	lfFile := filepath.Join(tmpDir, "lf.yml")
+	lfContent := "# config\ntheme: dark\n"
+	if err := os.WriteFile(lfFile, []byte(lfContent), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfgLF, err := Load(lfFile)
+	if err != nil {
+		t.Fatalf("load err: %v", err)
+	}
+	if err := cfgLF.AddPinChat("alice@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddPinChat err: %v", err)
+	}
+	data, _ = os.ReadFile(lfFile)
+	assertPureLineEnding(t, data, false)
+
+	// 4. Newly created file uses OS default line ending
+	newFile := filepath.Join(tmpDir, "new.yml")
+	cfgNew := &Config{SourcePath: newFile}
+	if err := cfgNew.AddPinChat("alice@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddPinChat new file err: %v", err)
+	}
+	data, _ = os.ReadFile(newFile)
+	assertPureLineEnding(t, data, runtime.GOOS == "windows")
+}
+
+func TestExampleConfigCRLFAddRemove(t *testing.T) {
+	exampleBytes, err := os.ReadFile(filepath.Join("..", "..", "watui.example.yaml"))
+	if err != nil {
+		t.Fatalf("read example err: %v", err)
+	}
+	// Normalize example to CRLF to simulate Windows watui.yml
+	crlfExample := strings.ReplaceAll(strings.ReplaceAll(string(exampleBytes), "\r\n", "\n"), "\n", "\r\n")
+
+	tmpDir := t.TempDir()
+	cfgFile := filepath.Join(tmpDir, "watui.yml")
+	if err := os.WriteFile(cfgFile, []byte(crlfExample), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+
+	cfg, err := Load(cfgFile)
+	if err != nil {
+		t.Fatalf("load err: %v", err)
+	}
+	if err := cfg.AddPinChat("120363311130744191@g.us"); err != nil {
+		t.Fatalf("AddPinChat err: %v", err)
+	}
+	if err := cfg.AddMuteChat("919876543210@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddMuteChat err: %v", err)
+	}
+
+	data, _ := os.ReadFile(cfgFile)
+	assertPureLineEnding(t, data, true)
+
+	reloaded, err := Load(cfgFile)
+	if err != nil {
+		t.Fatalf("reload err: %v", err)
+	}
+	if !reloaded.IsPinned("120363311130744191@g.us") {
+		t.Errorf("expected pinned chat after reload")
+	}
+	if !reloaded.IsMuted("919876543210@s.whatsapp.net") {
+		t.Errorf("expected muted chat after reload")
 	}
 }

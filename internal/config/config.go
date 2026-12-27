@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -1267,68 +1268,167 @@ func digitsOnly(s string) string {
 	return DigitsOnly(s)
 }
 
-// AddMuteChat adds a chat JID to the in-memory Mute list and updates the config file on disk.
-func (c *Config) AddMuteChat(chatID string) error {
-	chatID = strings.TrimSpace(chatID)
-	if chatID == "" {
-		return errors.New("cannot mute empty chat ID")
-	}
+var yamlSeqItemLineRegex = regexp.MustCompile(`^([ ]*)-(?:[ \t]+(.*)|[ \t]*)$`)
 
-	// Update in-memory list if not already present
-	alreadyPresent := false
-	for _, m := range c.Mute {
-		if m == chatID {
-			alreadyPresent = true
-			break
+var (
+	muteSectionRegex   = regexp.MustCompile(`^(mute|muted):\s*(#.*)?$`)
+	commentedMuteRegex = regexp.MustCompile(`^#\s*(mute|muted):\s*(#.*)?$`)
+	muteFlowRegex      = regexp.MustCompile(`^(mute|muted):\s*(\[.*\])\s*(#.*)?$`)
+
+	pinSectionRegex   = regexp.MustCompile(`^(pin|pinned):\s*(#.*)?$`)
+	commentedPinRegex = regexp.MustCompile(`^#\s*(pin|pinned):\s*(#.*)?$`)
+	pinFlowRegex      = regexp.MustCompile(`^(pin|pinned):\s*(\[.*\])\s*(#.*)?$`)
+)
+
+func defaultLineEnding() string {
+	if runtime.GOOS == "windows" {
+		return "\r\n"
+	}
+	return "\n"
+}
+
+func detectLineEnding(data []byte) string {
+	if bytes.Contains(data, []byte("\r\n")) {
+		return "\r\n"
+	}
+	if bytes.Contains(data, []byte("\n")) {
+		return "\n"
+	}
+	return defaultLineEnding()
+}
+
+func splitLinesPreservingEOL(data []byte) (lines []string, eol string, hasTrailingNewline bool) {
+	eol = detectLineEnding(data)
+	text := string(data)
+	hasTrailingNewline = strings.HasSuffix(text, "\n")
+	if hasTrailingNewline {
+		text = strings.TrimSuffix(text, "\n")
+		text = strings.TrimSuffix(text, "\r")
+	}
+	if text == "" {
+		return nil, eol, hasTrailingNewline
+	}
+	rawLines := strings.Split(text, "\n")
+	lines = make([]string, len(rawLines))
+	for i, l := range rawLines {
+		lines[i] = strings.TrimRight(l, "\r")
+	}
+	return lines, eol, hasTrailingNewline
+}
+
+func joinLinesWithEOL(lines []string, eol string, hasTrailingNewline bool) string {
+	out := strings.Join(lines, eol)
+	if hasTrailingNewline && len(lines) > 0 {
+		out += eol
+	}
+	return out
+}
+
+func detectSectionItemIndent(lines []string, headerIdx int) string {
+	for j := headerIdx + 1; j < len(lines); j++ {
+		raw := lines[j]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
 		}
+		if m := yamlSeqItemLineRegex.FindStringSubmatch(raw); m != nil {
+			return m[1]
+		}
+		break
 	}
-	if !alreadyPresent {
-		c.Mute = append(c.Mute, chatID)
-	}
+	return "  "
+}
 
-	targetPath := c.SourcePath
-	if targetPath == "" {
-		for _, p := range defaultCandidatePaths() {
-			if _, err := os.Stat(p); err == nil {
-				targetPath = p
-				break
+func stripInlineYAMLComment(s string) string {
+	var inQuote rune
+	escaped := false
+	for i, r := range s {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote == '"' && r == '\\' {
+			escaped = true
+			continue
+		}
+		if inQuote != 0 {
+			if r == inQuote {
+				inQuote = 0
 			}
+			continue
 		}
-		if targetPath == "" {
-			targetPath = "watui.yaml"
+		if r == '"' || r == '\'' {
+			inQuote = r
+			continue
+		}
+		if r == '#' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
+			return s[:i]
 		}
 	}
+	return s
+}
 
+func extractSeqItemValue(raw string) (string, bool) {
+	m := yamlSeqItemLineRegex.FindStringSubmatch(raw)
+	if m == nil {
+		return "", false
+	}
+	rest := strings.TrimSpace(stripInlineYAMLComment(strings.TrimSpace(m[2])))
+	if rest == "" {
+		return "", true
+	}
+	var s string
+	if err := yaml.Unmarshal([]byte(rest), &s); err == nil {
+		return s, true
+	}
+	return strings.Trim(rest, `"'`), true
+}
+
+func formatFlowSequence(items []string) string {
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = fmt.Sprintf("%q", item)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+func (c *Config) resolveWritableConfigPath() string {
+	if c.SourcePath != "" {
+		return c.SourcePath
+	}
+	for _, p := range defaultCandidatePaths() {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return "watui.yaml"
+}
+
+func addChatToSection(targetPath, sectionName string, sectionRegex, commentedRegex, flowRegex *regexp.Regexp, chatID string, prependIfMissing bool) error {
 	data, err := os.ReadFile(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			content := fmt.Sprintf("mute:\n  - %q\n", chatID)
+			eol := defaultLineEnding()
+			content := fmt.Sprintf("%s:%s  - %q%s", sectionName, eol, chatID, eol)
 			return os.WriteFile(targetPath, []byte(content), 0644)
 		}
 		return fmt.Errorf("failed to read config file %q: %w", targetPath, err)
 	}
 
-	lines := strings.Split(string(data), "\n")
-	newLines := make([]string, 0, len(lines)+2)
+	lines, eol, hasTrailingNewline := splitLinesPreservingEOL(data)
+	newLines := make([]string, 0, len(lines)+3)
 
-	muteLineRegex := regexp.MustCompile(`^mute:\s*(#.*)?$`)
-	commentedMuteRegex := regexp.MustCompile(`^#\s*mute:\s*$`)
-
-	foundActiveMute := false
 	inserted := false
 
-	// First check if an active "mute:" already exists
+	// 1. Check for an active block section (e.g. "pin:") or flow sequence (e.g. "pin: []").
 	for i, line := range lines {
-		trimmed := strings.TrimRight(line, "\r")
-		if muteLineRegex.MatchString(trimmed) {
-			foundActiveMute = true
+		if !inserted && sectionRegex.MatchString(line) {
+			indent := detectSectionItemIndent(lines, i)
 			newLines = append(newLines, line)
 			foundInFile := false
 			for j := i + 1; j < len(lines); j++ {
-				t := strings.TrimSpace(strings.TrimRight(lines[j], "\r"))
-				if strings.HasPrefix(t, "-") {
-					val := strings.TrimSpace(strings.TrimPrefix(t, "-"))
-					val = strings.Trim(val, `"'`)
+				t := strings.TrimSpace(lines[j])
+				if val, ok := extractSeqItemValue(lines[j]); ok {
 					if val == chatID {
 						foundInFile = true
 						break
@@ -1338,34 +1438,176 @@ func (c *Config) AddMuteChat(chatID string) error {
 				}
 			}
 			if !foundInFile {
-				newLines = append(newLines, fmt.Sprintf("  - %q", chatID))
+				newLines = append(newLines, fmt.Sprintf("%s- %q", indent, chatID))
 			}
 			inserted = true
 			continue
 		}
+		if !inserted {
+			if m := flowRegex.FindStringSubmatch(line); m != nil {
+				var items []string
+				if err := yaml.Unmarshal([]byte(m[2]), &items); err == nil {
+					key := m[1]
+					comment := m[3]
+					suffix := ""
+					if comment != "" {
+						suffix = " " + comment
+					}
+					foundInFile := false
+					for _, item := range items {
+						if strings.TrimSpace(item) == chatID {
+							foundInFile = true
+							break
+						}
+					}
+					if len(items) == 0 {
+						newLines = append(newLines, key+":"+suffix)
+						newLines = append(newLines, fmt.Sprintf("  - %q", chatID))
+					} else {
+						if !foundInFile {
+							items = append(items, chatID)
+						}
+						newLines = append(newLines, key+": "+formatFlowSequence(items)+suffix)
+					}
+					inserted = true
+					continue
+				}
+			}
+		}
 		newLines = append(newLines, line)
 	}
 
-	if !foundActiveMute {
-		newLines = make([]string, 0, len(lines)+2)
+	// 2. If no active section exists, uncomment a commented section (e.g. "# pin:").
+	if !inserted {
+		newLines = make([]string, 0, len(lines)+3)
 		for _, line := range lines {
-			trimmed := strings.TrimRight(line, "\r")
-			if !inserted && commentedMuteRegex.MatchString(trimmed) {
-				newLines = append(newLines, "mute:")
-				newLines = append(newLines, fmt.Sprintf("  - %q", chatID))
-				inserted = true
-				continue
+			if !inserted {
+				if m := commentedRegex.FindStringSubmatch(line); m != nil {
+					header := m[1] + ":"
+					if m[2] != "" {
+						header += " " + m[2]
+					}
+					newLines = append(newLines, header)
+					newLines = append(newLines, fmt.Sprintf("  - %q", chatID))
+					inserted = true
+					continue
+				}
 			}
 			newLines = append(newLines, line)
 		}
 	}
 
+	// 3. If still not found, create a new section cleanly.
 	if !inserted {
-		newLines = append(newLines, "", "mute:", fmt.Sprintf("  - %q", chatID))
+		if len(lines) == 0 {
+			newLines = []string{sectionName + ":", fmt.Sprintf("  - %q", chatID)}
+			hasTrailingNewline = true
+		} else if prependIfMissing {
+			insertAt := 0
+			for insertAt < len(newLines) && strings.TrimSpace(newLines[insertAt]) == "---" {
+				insertAt++
+				break
+			}
+			if insertAt > 0 {
+				block := []string{sectionName + ":", fmt.Sprintf("  - %q", chatID), ""}
+				rest := append([]string(nil), newLines[insertAt:]...)
+				newLines = append(append(newLines[:insertAt], block...), rest...)
+			} else {
+				newLines = append([]string{sectionName + ":", fmt.Sprintf("  - %q", chatID), ""}, newLines...)
+			}
+		} else {
+			if strings.TrimSpace(newLines[len(newLines)-1]) != "" {
+				newLines = append(newLines, "")
+			}
+			newLines = append(newLines, sectionName+":", fmt.Sprintf("  - %q", chatID))
+			hasTrailingNewline = true
+		}
 	}
 
-	out := strings.Join(newLines, "\n")
+	out := joinLinesWithEOL(newLines, eol, hasTrailingNewline)
 	return os.WriteFile(targetPath, []byte(out), 0644)
+}
+
+func removeChatFromSection(targetPath string, sectionRegex, flowRegex *regexp.Regexp, chatID string, chatNames ...string) error {
+	data, err := os.ReadFile(targetPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to read config file %q: %w", targetPath, err)
+	}
+
+	lines, eol, hasTrailingNewline := splitLinesPreservingEOL(data)
+	newLines := make([]string, 0, len(lines))
+
+	inSection := false
+
+	for _, line := range lines {
+		trimmedSpace := strings.TrimSpace(line)
+
+		if sectionRegex.MatchString(line) {
+			inSection = true
+			newLines = append(newLines, line)
+			continue
+		}
+
+		if m := flowRegex.FindStringSubmatch(line); m != nil {
+			inSection = false
+			var items []string
+			if err := yaml.Unmarshal([]byte(m[2]), &items); err == nil {
+				remaining := make([]string, 0, len(items))
+				for _, item := range items {
+					trimmedItem := strings.TrimSpace(item)
+					if trimmedItem == chatID || MatchTarget(trimmedItem, chatID, chatNames...) {
+						continue
+					}
+					remaining = append(remaining, item)
+				}
+				suffix := ""
+				if m[3] != "" {
+					suffix = " " + m[3]
+				}
+				newLines = append(newLines, m[1]+": "+formatFlowSequence(remaining)+suffix)
+				continue
+			}
+		}
+
+		if inSection {
+			if val, ok := extractSeqItemValue(line); ok {
+				if val == chatID || MatchTarget(val, chatID, chatNames...) {
+					continue
+				}
+			} else if trimmedSpace != "" && !strings.HasPrefix(trimmedSpace, "#") {
+				inSection = false
+			}
+		}
+
+		newLines = append(newLines, line)
+	}
+
+	out := joinLinesWithEOL(newLines, eol, hasTrailingNewline)
+	return os.WriteFile(targetPath, []byte(out), 0644)
+}
+
+// AddMuteChat adds a chat JID to the in-memory Mute list and updates the config file on disk.
+func (c *Config) AddMuteChat(chatID string) error {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return errors.New("cannot mute empty chat ID")
+	}
+
+	alreadyPresent := false
+	for _, m := range c.GetMuted() {
+		if m == chatID {
+			alreadyPresent = true
+			break
+		}
+	}
+	if !alreadyPresent {
+		c.Mute = append(c.Mute, chatID)
+	}
+
+	return addChatToSection(c.resolveWritableConfigPath(), "mute", muteSectionRegex, commentedMuteRegex, muteFlowRegex, chatID, false)
 }
 
 // RemoveMuteChat removes a chat JID (and matching names) from the in-memory Mute list and updates the config file on disk.
@@ -1396,61 +1638,7 @@ func (c *Config) RemoveMuteChat(chatID string, chatNames ...string) error {
 	}
 	c.Muted = newMuted
 
-	targetPath := c.SourcePath
-	if targetPath == "" {
-		for _, p := range defaultCandidatePaths() {
-			if _, err := os.Stat(p); err == nil {
-				targetPath = p
-				break
-			}
-		}
-		if targetPath == "" {
-			targetPath = "watui.yaml"
-		}
-	}
-
-	data, err := os.ReadFile(targetPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("failed to read config file %q: %w", targetPath, err)
-	}
-
-	lines := strings.Split(string(data), "\n")
-	newLines := make([]string, 0, len(lines))
-
-	muteSectionRegex := regexp.MustCompile(`^(mute|muted):\s*(#.*)?$`)
-	inMuteSection := false
-
-	for _, line := range lines {
-		trimmed := strings.TrimRight(line, "\r")
-		trimmedSpace := strings.TrimSpace(trimmed)
-
-		if muteSectionRegex.MatchString(trimmed) {
-			inMuteSection = true
-			newLines = append(newLines, line)
-			continue
-		}
-
-		if inMuteSection {
-			if strings.HasPrefix(trimmedSpace, "-") {
-				val := strings.TrimSpace(strings.TrimPrefix(trimmedSpace, "-"))
-				val = strings.Trim(val, `"'`)
-				if val == chatID || MatchTarget(val, chatID, chatNames...) {
-					// Drop this line
-					continue
-				}
-			} else if trimmedSpace != "" && !strings.HasPrefix(trimmedSpace, "#") {
-				inMuteSection = false
-			}
-		}
-
-		newLines = append(newLines, line)
-	}
-
-	out := strings.Join(newLines, "\n")
-	return os.WriteFile(targetPath, []byte(out), 0644)
+	return removeChatFromSection(c.resolveWritableConfigPath(), muteSectionRegex, muteFlowRegex, chatID, chatNames...)
 }
 
 // AddPinChat adds a chat JID to the in-memory Pin list and updates the config file on disk.
@@ -1460,10 +1648,9 @@ func (c *Config) AddPinChat(chatID string) error {
 		return errors.New("cannot pin empty chat ID")
 	}
 
-	// Update in-memory list if not already present
 	alreadyPresent := false
-	for _, p := range append(c.Pin, c.Pinned...) {
-		if strings.TrimSpace(p) == chatID {
+	for _, p := range c.GetPinned() {
+		if p == chatID {
 			alreadyPresent = true
 			break
 		}
@@ -1472,86 +1659,7 @@ func (c *Config) AddPinChat(chatID string) error {
 		c.Pin = append(c.Pin, chatID)
 	}
 
-	targetPath := c.SourcePath
-	if targetPath == "" {
-		for _, p := range defaultCandidatePaths() {
-			if _, err := os.Stat(p); err == nil {
-				targetPath = p
-				break
-			}
-		}
-		if targetPath == "" {
-			targetPath = "watui.yaml"
-		}
-	}
-
-	data, err := os.ReadFile(targetPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			content := fmt.Sprintf("pin:\n  - %q\n", chatID)
-			return os.WriteFile(targetPath, []byte(content), 0644)
-		}
-		return fmt.Errorf("failed to read config file %q: %w", targetPath, err)
-	}
-
-	lines := strings.Split(string(data), "\n")
-	newLines := make([]string, 0, len(lines)+2)
-
-	pinLineRegex := regexp.MustCompile(`^(pin|pinned):\s*(#.*)?$`)
-	commentedPinRegex := regexp.MustCompile(`^#\s*(pin|pinned):\s*$`)
-
-	foundActivePin := false
-	inserted := false
-
-	// First check if an active "pin:" already exists
-	for i, line := range lines {
-		trimmed := strings.TrimRight(line, "\r")
-		if pinLineRegex.MatchString(trimmed) {
-			foundActivePin = true
-			newLines = append(newLines, line)
-			foundInFile := false
-			for j := i + 1; j < len(lines); j++ {
-				t := strings.TrimSpace(strings.TrimRight(lines[j], "\r"))
-				if strings.HasPrefix(t, "-") {
-					val := strings.TrimSpace(strings.TrimPrefix(t, "-"))
-					val = strings.Trim(val, `"'`)
-					if val == chatID {
-						foundInFile = true
-						break
-					}
-				} else if t != "" && !strings.HasPrefix(t, "#") {
-					break
-				}
-			}
-			if !foundInFile {
-				newLines = append(newLines, fmt.Sprintf("  - %q", chatID))
-			}
-			inserted = true
-			continue
-		}
-		newLines = append(newLines, line)
-	}
-
-	if !foundActivePin {
-		newLines = make([]string, 0, len(lines)+2)
-		for _, line := range lines {
-			trimmed := strings.TrimRight(line, "\r")
-			if !inserted && commentedPinRegex.MatchString(trimmed) {
-				newLines = append(newLines, "pin:")
-				newLines = append(newLines, fmt.Sprintf("  - %q", chatID))
-				inserted = true
-				continue
-			}
-			newLines = append(newLines, line)
-		}
-	}
-
-	if !inserted {
-		newLines = append([]string{"pin:", fmt.Sprintf("  - %q", chatID), ""}, newLines...)
-	}
-
-	out := strings.Join(newLines, "\n")
-	return os.WriteFile(targetPath, []byte(out), 0644)
+	return addChatToSection(c.resolveWritableConfigPath(), "pin", pinSectionRegex, commentedPinRegex, pinFlowRegex, chatID, true)
 }
 
 // RemovePinChat removes a chat JID (and matching names) from the in-memory Pin list and updates the config file on disk.
@@ -1582,59 +1690,5 @@ func (c *Config) RemovePinChat(chatID string, chatNames ...string) error {
 	}
 	c.Pinned = newPinned
 
-	targetPath := c.SourcePath
-	if targetPath == "" {
-		for _, p := range defaultCandidatePaths() {
-			if _, err := os.Stat(p); err == nil {
-				targetPath = p
-				break
-			}
-		}
-		if targetPath == "" {
-			targetPath = "watui.yaml"
-		}
-	}
-
-	data, err := os.ReadFile(targetPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("failed to read config file %q: %w", targetPath, err)
-	}
-
-	lines := strings.Split(string(data), "\n")
-	newLines := make([]string, 0, len(lines))
-
-	pinSectionRegex := regexp.MustCompile(`^(pin|pinned):\s*(#.*)?$`)
-	inPinSection := false
-
-	for _, line := range lines {
-		trimmed := strings.TrimRight(line, "\r")
-		trimmedSpace := strings.TrimSpace(trimmed)
-
-		if pinSectionRegex.MatchString(trimmed) {
-			inPinSection = true
-			newLines = append(newLines, line)
-			continue
-		}
-
-		if inPinSection {
-			if strings.HasPrefix(trimmedSpace, "-") {
-				val := strings.TrimSpace(strings.TrimPrefix(trimmedSpace, "-"))
-				val = strings.Trim(val, `"'`)
-				if val == chatID || MatchTarget(val, chatID, chatNames...) {
-					// Drop this line
-					continue
-				}
-			} else if trimmedSpace != "" && !strings.HasPrefix(trimmedSpace, "#") {
-				inPinSection = false
-			}
-		}
-
-		newLines = append(newLines, line)
-	}
-
-	out := strings.Join(newLines, "\n")
-	return os.WriteFile(targetPath, []byte(out), 0644)
+	return removeChatFromSection(c.resolveWritableConfigPath(), pinSectionRegex, pinFlowRegex, chatID, chatNames...)
 }
