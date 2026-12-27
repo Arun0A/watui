@@ -1504,9 +1504,15 @@ func addChatToSection(targetPath, sectionName string, sectionRegex, commentedReg
 			hasTrailingNewline = true
 		} else if prependIfMissing {
 			insertAt := 0
-			for insertAt < len(newLines) && strings.TrimSpace(newLines[insertAt]) == "---" {
-				insertAt++
-				break
+			for idx, raw := range newLines {
+				trimmed := strings.TrimSpace(raw)
+				if trimmed == "---" {
+					insertAt = idx + 1
+					break
+				}
+				if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+					break
+				}
 			}
 			if insertAt > 0 {
 				block := []string{sectionName + ":", fmt.Sprintf("  - %q", chatID), ""}

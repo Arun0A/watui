@@ -1143,7 +1143,7 @@ func TestConfigFlowSequencesAndDocMarkers(t *testing.T) {
 		t.Errorf("expected only bob muted after remove, got %v", reloaded2b.GetMuted())
 	}
 
-	// 3. Leading YAML document marker ---
+	// 3. Leading YAML document marker --- (both at line 1 and after leading comments)
 	docFile := filepath.Join(tmpDir, "doc.yml")
 	if err := os.WriteFile(docFile, []byte("---\ntheme: dark\n"), 0644); err != nil {
 		t.Fatalf("write err: %v", err)
@@ -1161,6 +1161,25 @@ func TestConfigFlowSequencesAndDocMarkers(t *testing.T) {
 	}
 	if !reloaded3.IsPinned("alice@s.whatsapp.net") || reloaded3.Theme != "dark" {
 		t.Errorf("expected alice pinned and theme dark, got pins=%v theme=%q", reloaded3.GetPinned(), reloaded3.Theme)
+	}
+
+	commentDocFile := filepath.Join(tmpDir, "comment_doc.yml")
+	if err := os.WriteFile(commentDocFile, []byte("# header comment\n---\ntheme: dark\n"), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfg3b, err := Load(commentDocFile)
+	if err != nil {
+		t.Fatalf("load err: %v", err)
+	}
+	if err := cfg3b.AddPinChat("alice@s.whatsapp.net"); err != nil {
+		t.Fatalf("AddPinChat err: %v", err)
+	}
+	reloaded3b, err := Load(commentDocFile)
+	if err != nil {
+		t.Fatalf("reload comment_doc err: %v", err)
+	}
+	if !reloaded3b.IsPinned("alice@s.whatsapp.net") || reloaded3b.Theme != "dark" {
+		t.Errorf("expected alice pinned and theme dark after comment+doc marker, got pins=%v theme=%q", reloaded3b.GetPinned(), reloaded3b.Theme)
 	}
 
 	// 4. Inline comment on list item (no duplicate added, properly removed)
