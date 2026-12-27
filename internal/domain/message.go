@@ -52,6 +52,7 @@ type Message struct {
 	IsMentioned   bool          `json:"is_mentioned,omitempty"`
 	IsEdit        bool          `json:"is_edit,omitempty"`
 	IsRevoke      bool          `json:"is_revoke,omitempty"`
+	IsViewOnce    bool          `json:"is_view_once,omitempty"`
 }
 
 // IsMedia returns true if the message represents a media attachment that can be previewed.

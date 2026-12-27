@@ -14,6 +14,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"watui/internal/config"
 	"watui/internal/domain"
@@ -6631,5 +6632,262 @@ func TestOutgoingMessageDeleteForEveryoneReflectsAsReplyWithDeletedTag(t *testin
 	}
 	if len(model.activeMsgs) != 0 {
 		t.Errorf("Expected message to be removed from activeMsgs after delete for me, got len=%d", len(model.activeMsgs))
+	}
+}
+
+func TestUnfocusedNotificationFocusEvents(t *testing.T) {
+	origNotify := notifyUnfocusedFunc
+	origOSFocus := osTerminalFocusedFunc
+	defer func() {
+		notifyUnfocusedFunc = origNotify
+		osTerminalFocusedFunc = origOSFocus
+	}()
+
+	// First verify DECSET 1004 FocusMsg/BlurMsg path (macOS/Linux).
+	osTerminalFocusedFunc = func() (bool, bool) { return true, false }
+
+	notifiedCh := make(chan domain.Message, 5)
+	notifyUnfocusedFunc = func(cfg *config.Config, msg domain.Message) {
+		notifiedCh <- msg
+	}
+
+	cfg := &config.Config{
+		Notifications: config.NotificationConfig{
+			Enabled:             true,
+			Sound:               true,
+			NotifyWhenUnfocused: true,
+		},
+	}
+	model := NewModel(context.Background(), &mockAdapter{}, cfg)
+
+	// Default focused -> should NOT notify
+	model.handleIncomingMessage(domain.Message{
+		ID:         "F1",
+		ChatID:     "alice@s.whatsapp.net",
+		Sender:     "alice@s.whatsapp.net",
+		SenderName: "Alice",
+		Body:       "while focused",
+		Timestamp:  time.Now(),
+	})
+	select {
+	case m := <-notifiedCh:
+		t.Fatalf("did not expect notification while terminal is focused, got %+v", m)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Blur terminal -> SHOULD notify on new incoming message
+	model.Update(tea.BlurMsg{})
+	if model.terminalFocused {
+		t.Fatalf("expected terminalFocused=false after BlurMsg")
+	}
+	model.handleIncomingMessage(domain.Message{
+		ID:         "F2",
+		ChatID:     "alice@s.whatsapp.net",
+		Sender:     "alice@s.whatsapp.net",
+		SenderName: "Alice",
+		Body:       "while blurred",
+		Timestamp:  time.Now(),
+	})
+	select {
+	case m := <-notifiedCh:
+		if m.ID != "F2" {
+			t.Fatalf("expected notification for F2, got %q", m.ID)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected notification while terminal is blurred")
+	}
+
+	// Focus terminal again -> should NOT notify
+	model.Update(tea.FocusMsg{})
+	if !model.terminalFocused {
+		t.Fatalf("expected terminalFocused=true after FocusMsg")
+	}
+	model.handleIncomingMessage(domain.Message{
+		ID:         "F3",
+		ChatID:     "alice@s.whatsapp.net",
+		Sender:     "alice@s.whatsapp.net",
+		SenderName: "Alice",
+		Body:       "refocused",
+		Timestamp:  time.Now(),
+	})
+	select {
+	case m := <-notifiedCh:
+		t.Fatalf("did not expect notification after FocusMsg, got %+v", m)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Verify Windows OS focus fallback path: even when Bubble Tea leaves terminalFocused=true,
+	// osTerminalFocusedFunc returning (false, true) triggers notification.
+	osTerminalFocusedFunc = func() (bool, bool) { return false, true }
+	model.handleIncomingMessage(domain.Message{
+		ID:         "F4",
+		ChatID:     "alice@s.whatsapp.net",
+		Sender:     "alice@s.whatsapp.net",
+		SenderName: "Alice",
+		Body:       "unfocused via OS check",
+		Timestamp:  time.Now(),
+	})
+	select {
+	case m := <-notifiedCh:
+		if m.ID != "F4" {
+			t.Fatalf("expected notification for F4, got %q", m.ID)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected notification when OS focus check reports unfocused")
+	}
+}
+
+func TestViewOnceMessageDisplay(t *testing.T) {
+	model := NewModel(context.Background(), &mockAdapter{})
+	model.width = 100
+	model.height = 30
+
+	voMsg := domain.Message{
+		ID:         "VO_1",
+		ChatID:     "alice@s.whatsapp.net",
+		ChatName:   "Alice",
+		Sender:     "alice@s.whatsapp.net",
+		SenderName: "Alice",
+		Timestamp:  time.Now(),
+		Type:       domain.MessageTypeImage,
+		Body:       "[Image]",
+		IsViewOnce: true,
+	}
+	model.handleIncomingMessage(voMsg)
+
+	// Unread list snippet should display [1 time message]
+	unread := strings.Join(model.renderUnreadListView(), "\n")
+	if !strings.Contains(unread, "[1 time message]") {
+		t.Errorf("expected unread list to display '[1 time message]', got:\n%s", unread)
+	}
+
+	// Chat view header should display [1 time message]
+	model.view = ViewChat
+	model.activeChatID = voMsg.ChatID
+	model.activeName = "Alice"
+	model.activeMsgs = []domain.Message{voMsg}
+	chatView := strings.Join(model.renderChatView(), "\n")
+	if !strings.Contains(chatView, "[1 time message]") {
+		t.Errorf("expected chat view to display '[1 time message]', got:\n%s", chatView)
+	}
+}
+
+func TestChatHoverHintsWrapWithinContentWidth(t *testing.T) {
+	model := NewModel(context.Background(), &mockAdapter{})
+	model.width = 80
+	model.height = 24
+	model.view = ViewChat
+	model.activeChatID = "alice@s.whatsapp.net"
+	model.activeName = "Alice"
+	model.activeMsgs = []domain.Message{
+		{
+			ID:         "M1",
+			ChatID:     "alice@s.whatsapp.net",
+			Sender:     "alice@s.whatsapp.net",
+			SenderName: "Alice",
+			Timestamp:  time.Now(),
+			Type:       domain.MessageTypeImage,
+			Body:       "[Image]",
+		},
+	}
+	model.selectedMsgIdx = 0
+
+	lines := model.renderChatView()
+	cw := model.contentWidth()
+	joined := strings.Join(lines, "\n")
+
+	if !strings.Contains(joined, "[w] Open with") || !strings.Contains(joined, "[Esc] Input") {
+		t.Errorf("expected full hover hints including '[w] Open with' and '[Esc] Input', got:\n%s", joined)
+	}
+	for i, l := range lines {
+		if w := lipgloss.Width(l); w > cw {
+			t.Errorf("line %d exceeds contentWidth (%d > %d): %q", i, w, cw, l)
+		}
+	}
+}
+
+func TestMediaOpenWithFromSavePromptAndHover(t *testing.T) {
+	model := NewModel(context.Background(), &mockAdapter{})
+	model.width = 100
+	model.height = 30
+	model.view = ViewChat
+	model.activeChatID = "alice@s.whatsapp.net"
+	model.activeName = "Alice"
+	model.activeMsgs = []domain.Message{
+		{
+			ID:         "IMG_1",
+			ChatID:     "alice@s.whatsapp.net",
+			Sender:     "alice@s.whatsapp.net",
+			SenderName: "Alice",
+			Timestamp:  time.Now(),
+			Type:       domain.MessageTypeImage,
+			Body:       "[Image]",
+		},
+	}
+	model.selectedMsgIdx = 0
+
+	// 1. After previewing an image, confirmSave prompt shows 'w: open with'
+	model.Update(mediaPreviewSuccessMsg{Path: "/tmp/cached_img.jpg"})
+	if !model.confirmSave {
+		t.Fatalf("expected confirmSave=true")
+	}
+	rendered := strings.Join(model.renderChatView(), "\n")
+	if !strings.Contains(rendered, "w: open with") {
+		t.Errorf("expected save prompt to include 'w: open with', got:\n%s", rendered)
+	}
+
+	// Pressing 'w' in confirmSave switches to promptOpenWith reusing cached path
+	model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}})
+	if model.confirmSave || !model.promptOpenWith {
+		t.Fatalf("expected confirmSave=false and promptOpenWith=true after 'w'")
+	}
+	if model.pendingOpenWithPath != "/tmp/cached_img.jpg" {
+		t.Fatalf("expected pendingOpenWithPath to keep cached file path, got %q", model.pendingOpenWithPath)
+	}
+	model.openWithInput.SetValue("feh")
+	_, openCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if openCmd == nil {
+		t.Fatalf("expected non-nil command to open cached image with custom app")
+	}
+	msg := openCmd()
+	docMsg, ok := msg.(docDownloadedToOpenMsg)
+	if !ok {
+		t.Fatalf("expected docDownloadedToOpenMsg, got %T", msg)
+	}
+	if docMsg.Path != "/tmp/cached_img.jpg" || docMsg.Cmd != "feh" {
+		t.Errorf("unexpected docDownloadedToOpenMsg: %+v", docMsg)
+	}
+
+	// 2. Pressing 'w' directly while hovering over an image in chat view
+	model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}})
+	if !model.promptOpenWith || model.pendingDocMsg == nil || model.pendingDocMsg.ID != "IMG_1" {
+		t.Fatalf("expected promptOpenWith=true with pendingDocMsg=IMG_1 when pressing 'w' on hovered image")
+	}
+	model.openWithInput.SetValue("imv")
+	_, hoverOpenCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if hoverOpenCmd == nil {
+		t.Fatalf("expected non-nil command when submitting open-with for hovered image")
+	}
+}
+
+func TestIsTerminalViewerCrossPlatform(t *testing.T) {
+	cases := []struct {
+		cmd  string
+		want bool
+	}{
+		{"nvim", true},
+		{"/usr/bin/less -R", true},
+		{"/opt/homebrew/bin/bat", true},
+		{"nvim.exe", true},
+		{`C:\Tools\vim.exe`, true},
+		{"bat.cmd", true},
+		{"feh", false},
+		{"vlc.exe", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isTerminalViewer(tc.cmd); got != tc.want {
+			t.Errorf("isTerminalViewer(%q) = %v, want %v", tc.cmd, got, tc.want)
+		}
 	}
 }

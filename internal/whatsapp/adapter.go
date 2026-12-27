@@ -507,6 +507,52 @@ func (a *Adapter) extractEditDetails(evt *events.Message) (targetID string, targ
 	return "", "", nil, false
 }
 
+func isViewOnceMessage(m *waE2E.Message) bool {
+	curr := m
+	for curr != nil {
+		if curr.ViewOnceMessage != nil && curr.ViewOnceMessage.Message != nil {
+			return true
+		}
+		if curr.ViewOnceMessageV2 != nil && curr.ViewOnceMessageV2.Message != nil {
+			return true
+		}
+		if curr.ViewOnceMessageV2Extension != nil && curr.ViewOnceMessageV2Extension.Message != nil {
+			return true
+		}
+		if curr.ImageMessage != nil && curr.ImageMessage.GetViewOnce() {
+			return true
+		}
+		if curr.VideoMessage != nil && curr.VideoMessage.GetViewOnce() {
+			return true
+		}
+		if curr.AudioMessage != nil && curr.AudioMessage.GetViewOnce() {
+			return true
+		}
+		if curr.EphemeralMessage != nil && curr.EphemeralMessage.Message != nil {
+			curr = curr.EphemeralMessage.Message
+			continue
+		}
+		if curr.DeviceSentMessage != nil && curr.DeviceSentMessage.Message != nil {
+			curr = curr.DeviceSentMessage.Message
+			continue
+		}
+		if curr.DocumentWithCaptionMessage != nil && curr.DocumentWithCaptionMessage.Message != nil {
+			curr = curr.DocumentWithCaptionMessage.Message
+			continue
+		}
+		if curr.BotInvokeMessage != nil && curr.BotInvokeMessage.Message != nil {
+			curr = curr.BotInvokeMessage.Message
+			continue
+		}
+		if curr.EditedMessage != nil && curr.EditedMessage.Message != nil {
+			curr = curr.EditedMessage.Message
+			continue
+		}
+		break
+	}
+	return false
+}
+
 func hasMedia(m *waE2E.Message) bool {
 	m = unwrapMessage(m)
 	if m == nil {
@@ -673,6 +719,8 @@ func NewAdapter(ctx context.Context, cfg Config) (*Adapter, error) {
 			quoted_text TEXT,
 			quoted_sender TEXT,
 			is_edit BOOLEAN,
+			is_revoke BOOLEAN,
+			is_view_once BOOLEAN,
 			raw_message BLOB
 		);
 		CREATE INDEX IF NOT EXISTS idx_watui_unread_chat_id ON watui_unread_messages(chat_id);
@@ -699,6 +747,7 @@ func NewAdapter(ctx context.Context, cfg Config) (*Adapter, error) {
 			quoted_sender TEXT,
 			is_edit BOOLEAN,
 			is_revoke BOOLEAN,
+			is_view_once BOOLEAN,
 			raw_message BLOB,
 			status TEXT
 		);
@@ -720,12 +769,14 @@ func NewAdapter(ctx context.Context, cfg Config) (*Adapter, error) {
 		_, _ = localDB.Exec("ALTER TABLE watui_unread_messages ADD COLUMN quoted_sender TEXT;")
 		_, _ = localDB.Exec("ALTER TABLE watui_unread_messages ADD COLUMN is_edit BOOLEAN;")
 		_, _ = localDB.Exec("ALTER TABLE watui_unread_messages ADD COLUMN is_revoke BOOLEAN;")
+		_, _ = localDB.Exec("ALTER TABLE watui_unread_messages ADD COLUMN is_view_once BOOLEAN;")
 		_, _ = localDB.Exec("ALTER TABLE watui_unread_messages ADD COLUMN status TEXT;")
 		_, _ = localDB.Exec("ALTER TABLE watui_messages ADD COLUMN quoted_id TEXT;")
 		_, _ = localDB.Exec("ALTER TABLE watui_messages ADD COLUMN quoted_text TEXT;")
 		_, _ = localDB.Exec("ALTER TABLE watui_messages ADD COLUMN quoted_sender TEXT;")
 		_, _ = localDB.Exec("ALTER TABLE watui_messages ADD COLUMN is_edit BOOLEAN;")
 		_, _ = localDB.Exec("ALTER TABLE watui_messages ADD COLUMN is_revoke BOOLEAN;")
+		_, _ = localDB.Exec("ALTER TABLE watui_messages ADD COLUMN is_view_once BOOLEAN;")
 		_, _ = localDB.Exec("ALTER TABLE watui_messages ADD COLUMN raw_message BLOB;")
 		_, _ = localDB.Exec("ALTER TABLE watui_messages ADD COLUMN status TEXT;")
 
@@ -3486,9 +3537,9 @@ func (a *Adapter) saveUnreadMessage(msg domain.Message, rawMsg ...*waE2E.Message
 		rawBytes, _ = proto.Marshal(rawMsg[0])
 	}
 	_, _ = a.localDB.Exec(`INSERT OR REPLACE INTO watui_unread_messages
-		(id, chat_id, chat_name, sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke, raw_message)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		msg.ID, msg.ChatID, msg.ChatName, msg.Sender, msg.SenderName, msg.Timestamp.Unix(), msg.Body, string(msg.Type), msg.IsFromMe, msg.QuotedID, msg.QuotedText, msg.QuotedSender, msg.IsEdit, msg.IsRevoke, rawBytes,
+		(id, chat_id, chat_name, sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke, is_view_once, raw_message)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.ID, msg.ChatID, msg.ChatName, msg.Sender, msg.SenderName, msg.Timestamp.Unix(), msg.Body, string(msg.Type), msg.IsFromMe, msg.QuotedID, msg.QuotedText, msg.QuotedSender, msg.IsEdit, msg.IsRevoke, msg.IsViewOnce, rawBytes,
 	)
 
 	// Keep unread messages table lean by pruning older messages beyond 100 per chat
@@ -3555,9 +3606,9 @@ func (a *Adapter) saveHistoryMessage(msg domain.Message, raw ...*waE2E.Message) 
 	}
 
 	_, _ = a.localDB.Exec(`INSERT OR REPLACE INTO watui_messages
-		(id, chat_id, chat_name, sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke, raw_message, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		msg.ID, chatID, msg.ChatName, msg.Sender, msg.SenderName, msg.Timestamp.Unix(), msg.Body, string(msg.Type), msg.IsFromMe, msg.QuotedID, msg.QuotedText, msg.QuotedSender, msg.IsEdit, msg.IsRevoke, rawBytes, statusVal,
+		(id, chat_id, chat_name, sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke, is_view_once, raw_message, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.ID, chatID, msg.ChatName, msg.Sender, msg.SenderName, msg.Timestamp.Unix(), msg.Body, string(msg.Type), msg.IsFromMe, msg.QuotedID, msg.QuotedText, msg.QuotedSender, msg.IsEdit, msg.IsRevoke, msg.IsViewOnce, rawBytes, statusVal,
 	)
 
 	// Keep history table strictly bounded per chat according to cyclic limit (default: 30)
@@ -3600,13 +3651,13 @@ func (a *Adapter) GetChatHistory(ctx context.Context, chatID string, limit int, 
 	var query string
 	var args []interface{}
 	if beforeTimestamp.IsZero() {
-		query = `SELECT id, chat_id, chat_name, sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke, status 
+		query = `SELECT id, chat_id, chat_name, sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke, is_view_once, status 
 			FROM watui_messages 
 			WHERE chat_id = ? OR chat_id = ? OR chat_id = ? 
 			ORDER BY timestamp DESC LIMIT ?`
 		args = []interface{}{chatID, nonAD, altTarget, limit}
 	} else {
-		query = `SELECT id, chat_id, chat_name, sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke, status 
+		query = `SELECT id, chat_id, chat_name, sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke, is_view_once, status 
 			FROM watui_messages 
 			WHERE (chat_id = ? OR chat_id = ? OR chat_id = ?) AND timestamp < ? 
 			ORDER BY timestamp DESC LIMIT ?`
@@ -3626,8 +3677,8 @@ func (a *Adapter) GetChatHistory(ctx context.Context, chatID string, limit int, 
 		var chatName, senderName, body, qID, qText, qSender, status sql.NullString
 		var msgType string
 		var isFromMe bool
-		var isEdit, isRevoke sql.NullBool
-		if err := rows.Scan(&m.ID, &m.ChatID, &chatName, &m.Sender, &senderName, &ts, &body, &msgType, &isFromMe, &qID, &qText, &qSender, &isEdit, &isRevoke, &status); err != nil {
+		var isEdit, isRevoke, isViewOnce sql.NullBool
+		if err := rows.Scan(&m.ID, &m.ChatID, &chatName, &m.Sender, &senderName, &ts, &body, &msgType, &isFromMe, &qID, &qText, &qSender, &isEdit, &isRevoke, &isViewOnce, &status); err != nil {
 			continue
 		}
 		if status.Valid && status.String != "" {
@@ -3653,6 +3704,7 @@ func (a *Adapter) GetChatHistory(ctx context.Context, chatID string, limit int, 
 		m.QuotedSender = qSender.String
 		m.IsEdit = isEdit.Valid && isEdit.Bool
 		m.IsRevoke = isRevoke.Valid && isRevoke.Bool
+		m.IsViewOnce = isViewOnce.Valid && isViewOnce.Bool
 		result = append(result, m)
 	}
 	_ = rows.Close()
@@ -3738,16 +3790,16 @@ func (a *Adapter) GetUnreadMessages(ctx context.Context) ([]domain.Message, erro
 
 	// Use partitioned window query to only pull the latest 50 unreads per chat, avoiding megabytes of stale backlog
 	rows, err := a.localDB.QueryContext(ctx, `
-		SELECT id, chat_id, chat_name, sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke
+		SELECT id, chat_id, chat_name, sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke, is_view_once
 		FROM (
 			SELECT id, chat_id, COALESCE(chat_name, '') AS chat_name, sender, sender_name, timestamp, body, type, is_from_me,
-			       quoted_id, quoted_text, quoted_sender, is_edit, is_revoke,
+			       quoted_id, quoted_text, quoted_sender, is_edit, is_revoke, is_view_once,
 			       ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY timestamp DESC) as rn
 			FROM watui_unread_messages
 		) WHERE rn <= 50
 		ORDER BY timestamp ASC`)
 	if err != nil {
-		rows, err = a.localDB.QueryContext(ctx, `SELECT id, chat_id, COALESCE(chat_name, ''), sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke
+		rows, err = a.localDB.QueryContext(ctx, `SELECT id, chat_id, COALESCE(chat_name, ''), sender, sender_name, timestamp, body, type, is_from_me, quoted_id, quoted_text, quoted_sender, is_edit, is_revoke, is_view_once
 			FROM watui_unread_messages ORDER BY timestamp ASC`)
 		if err != nil {
 			return nil, err
@@ -3762,8 +3814,8 @@ func (a *Adapter) GetUnreadMessages(ctx context.Context) ([]domain.Message, erro
 		var ts int64
 		var tStr string
 		var qID, qText, qSender sql.NullString
-		var isEdit, isRevoke sql.NullBool
-		if err := rows.Scan(&m.ID, &m.ChatID, &m.ChatName, &m.Sender, &m.SenderName, &ts, &m.Body, &tStr, &m.IsFromMe, &qID, &qText, &qSender, &isEdit, &isRevoke); err == nil {
+		var isEdit, isRevoke, isViewOnce sql.NullBool
+		if err := rows.Scan(&m.ID, &m.ChatID, &m.ChatName, &m.Sender, &m.SenderName, &ts, &m.Body, &tStr, &m.IsFromMe, &qID, &qText, &qSender, &isEdit, &isRevoke, &isViewOnce); err == nil {
 			m.Timestamp = time.Unix(ts, 0)
 			m.Type = domain.MessageType(tStr)
 			m.Status = domain.MessageStatusDelivered
@@ -3772,6 +3824,7 @@ func (a *Adapter) GetUnreadMessages(ctx context.Context) ([]domain.Message, erro
 			m.QuotedSender = qSender.String
 			m.IsEdit = isEdit.Valid && isEdit.Bool
 			m.IsRevoke = isRevoke.Valid && isRevoke.Bool
+			m.IsViewOnce = isViewOnce.Valid && isViewOnce.Bool
 			if strings.HasSuffix(m.ChatID, "@lid") {
 				lidUser := strings.TrimSuffix(m.ChatID, "@lid")
 				if idx := strings.Index(lidUser, ":"); idx != -1 {
@@ -4676,6 +4729,56 @@ func (a *Adapter) handleEvent(rawEvt interface{}) {
 
 		a.notifyMessage(domainMsg)
 
+	case *events.UndecryptableMessage:
+		if evt.IsUnavailable && evt.UnavailableType == events.UnavailableTypeViewOnce {
+			chatJID := evt.Info.Chat.ToNonAD()
+			if chatJID.Server == "lid" {
+				if pn := a.ResolveLIDToPhone(chatJID.User); pn != "" {
+					chatJID = types.NewJID(pn, types.DefaultUserServer)
+				}
+			}
+			senderJID := evt.Info.Sender.ToNonAD()
+			if senderJID.Server == "lid" {
+				if pn := a.ResolveLIDToPhone(senderJID.User); pn != "" {
+					senderJID = types.NewJID(pn, types.DefaultUserServer)
+				}
+			}
+			senderName := a.resolveParticipantName(evt.Info.Sender.String(), evt.Info.PushName)
+			if senderName == "" {
+				if evt.Info.PushName != "" {
+					senderName = evt.Info.PushName
+				} else {
+					senderName = senderJID.User
+				}
+			}
+			chatName := a.resolveChatName(chatJID)
+			if chatName == "" && !evt.Info.IsGroup {
+				chatName = senderName
+			}
+			msgStatus := domain.MessageStatusDelivered
+			if evt.Info.IsFromMe {
+				msgStatus = domain.MessageStatusSent
+			}
+			voMsg := domain.Message{
+				ID:         evt.Info.ID,
+				ChatID:     chatJID.String(),
+				ChatName:   chatName,
+				Sender:     senderJID.String(),
+				SenderName: senderName,
+				Timestamp:  evt.Info.Timestamp,
+				IsFromMe:   evt.Info.IsFromMe,
+				Type:       domain.MessageTypeText,
+				Body:       "(open on phone to view)",
+				Status:     msgStatus,
+				IsViewOnce: true,
+			}
+			if !voMsg.IsFromMe {
+				a.saveUnreadMessage(voMsg)
+			}
+			a.saveHistoryMessage(voMsg)
+			a.notifyMessage(voMsg)
+		}
+
 	case *events.DeleteForMe:
 		if evt.MessageID != "" && a.localDB != nil {
 			_, _ = a.localDB.Exec("DELETE FROM watui_messages WHERE id = ?", evt.MessageID)
@@ -4998,9 +5101,16 @@ func extractQuotedInfo(m *waE2E.Message) (string, string, string) {
 }
 
 func (a *Adapter) extractDomainMessage(evt *events.Message) (domain.Message, bool) {
+	isViewOnce := evt.IsViewOnce || isViewOnceMessage(evt.Message) || isViewOnceMessage(evt.RawMessage)
 	body, msgType, ok := extractMessageContent(evt.Message)
 	if !ok {
-		return domain.Message{}, false
+		if isViewOnce {
+			body = "(open on phone to view)"
+			msgType = domain.MessageTypeText
+			ok = true
+		} else {
+			return domain.Message{}, false
+		}
 	}
 
 	chatJID := evt.Info.Chat.ToNonAD()
@@ -5095,6 +5205,7 @@ func (a *Adapter) extractDomainMessage(evt *events.Message) (domain.Message, boo
 		QuotedSender:  qSenderName,
 		MentionedJIDs: mentionedJIDs,
 		IsMentioned:   isMentioned,
+		IsViewOnce:    isViewOnce,
 	}, true
 }
 
@@ -5232,6 +5343,7 @@ func (a *Adapter) extractWebMessage(chatID string, webMsg *waWeb.WebMessageInfo)
 		QuotedSender:  qSenderName,
 		MentionedJIDs: mentionedJIDs,
 		IsMentioned:   isMentioned,
+		IsViewOnce:    isViewOnceMessage(webMsg.Message),
 	}, true
 }
 

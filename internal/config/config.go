@@ -55,11 +55,12 @@ func (p *PreviewConfig) UnmarshalYAML(value *yaml.Node) error {
 
 // NotificationConfig controls desktop notifications and sounds for incoming messages.
 type NotificationConfig struct {
-	Enabled       bool   `json:"enabled" yaml:"enabled"`
-	Banner        bool   `json:"banner" yaml:"banner"`
-	Sound         bool   `json:"sound" yaml:"sound"`
-	SoundPath     string `json:"sound_path" yaml:"sound_path"`
-	OnlyOnMention bool   `json:"only_on_mention" yaml:"only_on_mention"`
+	Enabled             bool   `json:"enabled" yaml:"enabled"`
+	Banner              bool   `json:"banner" yaml:"banner"`
+	Sound               bool   `json:"sound" yaml:"sound"`
+	SoundPath           string `json:"sound_path" yaml:"sound_path"`
+	OnlyOnMention       bool   `json:"only_on_mention" yaml:"only_on_mention"`
+	NotifyWhenUnfocused bool   `json:"notify_when_unfocused" yaml:"notify_when_unfocused"`
 }
 
 // HistoryConfig controls local message history caching and cyclic retention.
@@ -248,6 +249,9 @@ func (c *Config) GetNotificationConfig() NotificationConfig {
 	}
 	if !n.OnlyOnMention && c.Notification.OnlyOnMention {
 		n.OnlyOnMention = true
+	}
+	if !n.NotifyWhenUnfocused && c.Notification.NotifyWhenUnfocused {
+		n.NotifyWhenUnfocused = true
 	}
 	return n
 }

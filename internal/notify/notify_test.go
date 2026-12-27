@@ -217,3 +217,17 @@ func TestOnlyOnMentionNotifications(t *testing.T) {
 		t.Errorf("Expected notification for general group message when only_on_mention: false")
 	}
 }
+
+func TestFormatNotificationViewOnce(t *testing.T) {
+	msg := domain.Message{
+		ChatID:     "123@s.whatsapp.net",
+		SenderName: "Alice",
+		Type:       domain.MessageTypeImage,
+		Body:       "[Image]",
+		IsViewOnce: true,
+	}
+	_, body := FormatNotification(msg)
+	if !strings.HasPrefix(body, "[1 time message] ") {
+		t.Errorf("expected body to start with '[1 time message] ', got %q", body)
+	}
+}

@@ -112,7 +112,8 @@
 #   banner: true            # Desktop notification banner (notify-send on Linux, toast on Windows, macOS alert)
 #   sound: true             # Audio notification sound
 #   sound_path: ""          # Custom audio file path (defaults to assets/default.mp3 next to binary/config)
-#   only_on_mention: true   # Group chats: notify only when mentioned/tagged (@you). Works irrespective of archive status (default: false)
+#   only_on_mention: true       # Group chats: notify only when mentioned/tagged (@you). Works irrespective of archive status (default: false)
+#   notify_when_unfocused: false # Notify (sound/banner) even while watui TUI is open when the terminal is not in focus (uses DECSET 1004)
 
 # 10. Background Notification Daemon Settings
 # Options for running watui headlessly in the background (watui -d).

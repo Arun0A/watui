@@ -79,6 +79,9 @@ func FormatNotification(msg domain.Message) (string, string) {
 	if body == "" && msg.IsMedia() {
 		body = fmt.Sprintf("[%s]", msg.Type)
 	}
+	if msg.IsViewOnce {
+		body = "[1 time message] " + body
+	}
 	if msg.IsEdit {
 		body = "[EDIT] " + body
 	}

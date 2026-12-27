@@ -81,6 +81,7 @@ var allKeybindGroups = []keybindGroup{
 			{key: "Ctrl+V / Alt+V", desc: "Paste from clipboard into input (focuses input)"},
 			{key: "l", desc: "Open link(s) from hovered message in OS default browser"},
 			{key: "p", desc: "Preview hovered media or document in viewer"},
+			{key: "w", desc: "Open hovered media or document with custom command"},
 			{key: "Space", desc: "Select/deselect message and advance to next"},
 			{key: "y", desc: "Copy all selected messages (text only) to clipboard"},
 			{key: "s", desc: "Save hovered media or selected messages to default download dir"},
@@ -97,7 +98,7 @@ var allKeybindGroups = []keybindGroup{
 		title: "DOCUMENT & MEDIA ACTIONS",
 		items: []keybindEntry{
 			{key: "o", desc: "Open document directly in configured viewer"},
-			{key: "w", desc: "Open with custom application command prompt"},
+			{key: "w", desc: "Open media or document with custom application command prompt"},
 			{key: "s", desc: "Save document directly to default download directory"},
 			{key: "Shift+S", desc: "Choose download location via file picker and save document"},
 			{key: "y / n", desc: "Confirm / cancel download prompt"},

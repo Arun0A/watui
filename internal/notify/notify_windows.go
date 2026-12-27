@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -24,6 +25,7 @@ var (
 	winmm              = syscall.NewLazyDLL("winmm.dll")
 	procPlaySoundW     = winmm.NewProc("PlaySoundW")
 	procMciSendStringW = winmm.NewProc("mciSendStringW")
+	mciMu              sync.Mutex
 )
 
 func playSoundWindows(soundPath string) {
@@ -43,6 +45,7 @@ func playSoundWindows(soundPath string) {
 
 	// For .mp3, .wma, or other media files, play using Win32 MCI (Media Control Interface)
 	// without spawning any external process or console window.
+	mciMu.Lock()
 	closeCmd, _ := syscall.UTF16PtrFromString("close watui_snd")
 	procMciSendStringW.Call(uintptr(unsafe.Pointer(closeCmd)), 0, 0, 0)
 
@@ -53,9 +56,11 @@ func playSoundWindows(soundPath string) {
 		if r1 == 0 {
 			playCmd, _ := syscall.UTF16PtrFromString("play watui_snd from 0")
 			procMciSendStringW.Call(uintptr(unsafe.Pointer(playCmd)), 0, 0, 0)
+			mciMu.Unlock()
 			return
 		}
 	}
+	mciMu.Unlock()
 
 	// Fallback: PowerShell with CREATE_NO_WINDOW so it NEVER blinks a console window
 	safePath := strings.ReplaceAll(absPath, "'", "''")

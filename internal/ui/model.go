@@ -28,6 +28,12 @@ import (
 	"watui/internal/domain"
 	"watui/internal/emoji"
 	"watui/internal/media"
+	"watui/internal/notify"
+)
+
+var (
+	notifyUnfocusedFunc   = notify.Dispatch
+	osTerminalFocusedFunc = osTerminalFocused
 )
 
 // ViewState represents the currently active screen in the TUI.
@@ -94,7 +100,8 @@ type Model struct {
 	confirmDocAction         bool                // true when prompting "Document: Open [o], Open with [w], or Save [s]?"
 	promptOpenWith           bool                // true when typing custom viewer in "Open with: "
 	openWithInput            textinput.Model     // textinput for custom application name
-	pendingDocMsg            *domain.Message     // message awaiting document action choice
+	pendingDocMsg            *domain.Message     // message awaiting document/media action choice
+	pendingOpenWithPath      string              // cached media path awaiting custom "Open with" command
 	confirmDelete            bool                // true when prompting "Delete message for you? (y/N)" or "Delete message for everyone? (y/N)"
 	pendingDeleteForEveryone bool                // true if confirming delete for everyone, false if for me
 	pendingDeleteMsg         *domain.Message     // message awaiting delete confirmation
@@ -133,10 +140,11 @@ type Model struct {
 	reactTargetMsg        *domain.Message
 
 	// App state
-	status        domain.ConnectionStatus
-	previewStatus string
-	width         int
-	height        int
+	status          domain.ConnectionStatus
+	previewStatus   string
+	width           int
+	height          int
+	terminalFocused bool
 
 	msgChan       chan domain.Message
 	statusChan    chan domain.ConnectionStatus
@@ -353,6 +361,7 @@ func NewModel(ctx context.Context, adapter domain.WhatsAppAdapter, cfgs ...*conf
 		emojiSearch:       ei,
 		filteredEmojis:    emoji.AllList(),
 		status:            domain.StatusConnecting,
+		terminalFocused:   true,
 		msgChan:           make(chan domain.Message, 200),
 		statusChan:        make(chan domain.ConnectionStatus, 10),
 		dismissChan:       make(chan string, 50),
@@ -865,6 +874,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
+	case tea.FocusMsg:
+		m.terminalFocused = true
+		return m, nil
+
+	case tea.BlurMsg:
+		m.terminalFocused = false
+		return m, nil
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -1348,6 +1365,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "enter":
 				appCmd := strings.TrimSpace(m.openWithInput.Value())
 				m.promptOpenWith = false
+				cachedPath := m.pendingOpenWithPath
+				m.pendingOpenWithPath = ""
+				if appCmd != "" && cachedPath != "" {
+					m.pendingDocMsg = nil
+					return m, func() tea.Msg {
+						return docDownloadedToOpenMsg{Path: cachedPath, Cmd: appCmd}
+					}
+				}
 				if appCmd != "" && m.pendingDocMsg != nil {
 					targetMsg := *m.pendingDocMsg
 					m.pendingDocMsg = nil
@@ -1358,6 +1383,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "esc":
 				m.promptOpenWith = false
 				m.pendingDocMsg = nil
+				m.pendingOpenWithPath = ""
 				m.previewStatus = ""
 				return m, nil
 			default:
@@ -1491,6 +1517,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.previewStatus = fmt.Sprintf("Saved to %s", destPath)
 				}
 				return m, nil
+			case "w", "W":
+				m.confirmSave = false
+				m.promptOpenWith = true
+				m.pendingOpenWithPath = m.pendingSavePath
+				m.pendingSavePath = ""
+				m.pendingDocMsg = nil
+				m.openWithInput.SetValue("")
+				m.openWithInput.Focus()
+				return m, textinput.Blink
 			case "shift+s", "S":
 				m.confirmSave = false
 				srcPath := m.pendingSavePath
@@ -2302,6 +2337,7 @@ func (m *Model) handleIncomingMessage(msg domain.Message) {
 		}
 		if !foundInActive {
 			m.appendIncomingChatMessage(msg)
+			m.maybeNotifyUnfocused(msg, isArchived)
 		}
 		go func() {
 			_ = m.adapter.MarkRead(m.ctx, msg.ChatID, msg.Sender, []string{msg.ID})
@@ -2368,6 +2404,7 @@ func (m *Model) handleIncomingMessage(msg domain.Message) {
 			LastReceived: msg.Timestamp,
 		}
 		m.unreadChats[msg.ChatID] = chat
+		m.maybeNotifyUnfocused(msg, isArchived)
 	} else {
 		alreadyPresent := false
 		for i, existing := range chat.Messages {
@@ -2387,6 +2424,7 @@ func (m *Model) handleIncomingMessage(msg domain.Message) {
 		if !alreadyPresent {
 			if !msg.IsRevoke {
 				chat.UnreadCount++
+				m.maybeNotifyUnfocused(msg, isArchived)
 			}
 			if msg.MentionsMe() {
 				chat.HasMention = true
@@ -3546,6 +3584,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 				m.confirmDocAction = false
 				m.promptOpenWith = false
 				m.pendingDocMsg = nil
+				m.pendingOpenWithPath = ""
 				if target.Type == domain.MessageTypeDocument {
 					m.confirmDocAction = true
 					m.pendingDocMsg = &target
@@ -3553,6 +3592,25 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 					return nil
 				}
 				return m.previewMediaCmd(target)
+			}
+			return nil
+
+		case "w", "W":
+			if m.selectedMsgIdx < len(m.activeMsgs) {
+				target := m.activeMsgs[m.selectedMsgIdx]
+				if !target.IsMedia() {
+					m.previewStatus = "Selected message has no media"
+					return nil
+				}
+				m.confirmSave = false
+				m.confirmDocAction = false
+				m.pendingOpenWithPath = ""
+				m.pendingDocMsg = &target
+				m.promptOpenWith = true
+				m.openWithInput.SetValue("")
+				m.openWithInput.Focus()
+				m.previewStatus = ""
+				return textinput.Blink
 			}
 			return nil
 
@@ -4956,6 +5014,8 @@ func (m *Model) renderUnreadListView() []string {
 
 				if last.IsRevoke {
 					clean = "[Deleted for everyone] " + clean
+				} else if last.IsViewOnce {
+					clean = "[1 time message] " + clean
 				} else if last.IsEdit {
 					clean = "[EDIT] " + clean
 				}
@@ -5017,7 +5077,7 @@ func (m *Model) renderUnreadListView() []string {
 	} else if m.confirmDocAction {
 		statusNotice = m.styles.PromptText.Render("Document: Open [o], Open with [w], Save [s], or Choose location [S]? (Esc to cancel)")
 	} else if m.confirmSave {
-		statusNotice = m.styles.PromptText.Render("Save? [y/s: default dir, S: choose location, n: cancel]")
+		statusNotice = m.styles.PromptText.Render("Save? [y/s: default, S: choose dir, w: open with, n: cancel]")
 	} else if m.previewStatus != "" {
 		statusNotice = m.styles.NoticeText.Render(m.previewStatus)
 	}
@@ -5039,12 +5099,12 @@ func (m *Model) renderUnreadListView() []string {
 		if lipgloss.Width(mediaHint)+3+lipgloss.Width(statusNotice) <= cw {
 			lines = append(lines, m.styles.Help.Render(mediaHint)+" · "+statusNotice)
 		} else {
-			lines = append(lines, statusNotice)
+			lines = append(lines, wrapStyledLine(statusNotice, cw)...)
 		}
 	} else if selectedHasMedia {
 		lines = append(lines, m.styles.Help.Render("[Alt+P] Preview Media"))
 	} else if statusNotice != "" {
-		lines = append(lines, statusNotice)
+		lines = append(lines, wrapStyledLine(statusNotice, cw)...)
 	} else {
 		lines = append(lines, "")
 	}
@@ -5140,12 +5200,18 @@ func (m *Model) renderChatMessageLines(cw, start int) []string {
 			selectPrefix = m.styles.SelectPrefix.Render("[✓] ")
 		}
 
+		viewOnceBadge := ""
+		if msg.IsViewOnce {
+			viewOnceBadge = " " + m.styles.EphemeralBadge.Render("[1 time message]")
+		}
+
 		if msg.IsFromMe {
-			header = fmt.Sprintf("%s%s%s %s%s",
+			header = fmt.Sprintf("%s%s%s %s%s%s",
 				cursorPrefix,
 				selectPrefix,
 				m.styles.MsgYouHeader.Render("You"),
 				m.styles.Status.Render(timeStr),
+				viewOnceBadge,
 				mediaBadge,
 			)
 		} else {
@@ -5153,11 +5219,12 @@ func (m *Model) renderChatMessageLines(cw, start int) []string {
 			if sender == "" {
 				sender = "Them"
 			}
-			header = fmt.Sprintf("%s%s%s %s%s",
+			header = fmt.Sprintf("%s%s%s %s%s%s",
 				cursorPrefix,
 				selectPrefix,
 				m.styles.SelectedTitle.Render(sender),
 				m.styles.Status.Render(timeStr),
+				viewOnceBadge,
 				mediaBadge,
 			)
 		}
@@ -5444,41 +5511,6 @@ func (m *Model) renderChatView() []string {
 		}
 	}
 
-	m.input.SetWidth(max(20, cw-6))
-	inputLines := strings.Split(m.input.View(), "\n")
-	inputH := len(inputLines) + replyBarLines + editBarLines + len(mentionHintLines)
-	availH := max(1, m.maxCanvasHeight()-5-inputH)
-	m.chatScrollOffset = max(0, min(m.chatScrollOffset, len(msgLines)-availH))
-	if m.chatScrollOffset == 0 || m.selectedMsgIdx < 0 {
-		m.navNewMsgCount = 0
-	}
-	end := len(msgLines) - m.chatScrollOffset
-	start := max(0, end-availH)
-	lines = append(lines, msgLines[start:end]...)
-
-	scrollInfo := ""
-	if m.chatScrollOffset > 0 {
-		scrollInfo = fmt.Sprintf(" · [PgUp/PgDn] (%d lines up)", m.chatScrollOffset)
-	}
-
-	// Pad with blank lines if fewer than availH
-	renderedMsgLines := len(lines) - 3
-	for k := renderedMsgLines; k < availH; k++ {
-		lines = append(lines, "")
-	}
-
-	// One line padding on top of the message box / reply bar / edit bar
-	lines = append(lines, "")
-	if replyBarStr != "" {
-		lines = append(lines, replyBarStr)
-	} else if editBarStr != "" {
-		lines = append(lines, editBarStr)
-	}
-	lines = append(lines, inputLines...)
-	if len(mentionHintLines) > 0 {
-		lines = append(lines, mentionHintLines...)
-	}
-
 	mediaIndices := m.getChatMediaIndices()
 	var dynamicHelp string
 
@@ -5486,7 +5518,7 @@ func (m *Model) renderChatView() []string {
 		if len(m.multiSelectedMsgs) > 0 {
 			dynamicHelp = fmt.Sprintf("[%d selected] [Space] Toggle · [y] Copy · [d/D] Delete · [s] Save · [Esc] Clear", len(m.multiSelectedMsgs))
 		} else {
-			dynamicHelp = "[j/k] Msg · [i] Info · [Space] Select · [p] Preview · [r] Reply · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input"
+			dynamicHelp = "[j/k] Msg · [i] Info · [Space] Select · [p] Preview · [w] Open with · [r] Reply · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input"
 		}
 	} else if m.editTargetMsg != nil {
 		dynamicHelp = "[Enter] Save Edit · [Esc] Cancel Edit"
@@ -5497,13 +5529,7 @@ func (m *Model) renderChatView() []string {
 		} else if len(mediaIndices) == 1 {
 			mediaHelp = "[Alt+P] Preview Media"
 		}
-
 		dynamicHelp = mediaHelp
-		if dynamicHelp != "" && scrollInfo != "" {
-			dynamicHelp = dynamicHelp + " " + scrollInfo
-		} else if dynamicHelp == "" && scrollInfo != "" {
-			dynamicHelp = strings.TrimPrefix(scrollInfo, " · ")
-		}
 	}
 
 	newMsgNotice := ""
@@ -5521,7 +5547,7 @@ func (m *Model) renderChatView() []string {
 	} else if m.confirmDocAction {
 		statusNotice = m.styles.PromptText.Render("Document: Open [o], Open with [w], Save [s], or Choose location [S]? (Esc to cancel)")
 	} else if m.confirmSave {
-		statusNotice = m.styles.PromptText.Render("Save? [y/s: default dir, S: choose location, n: cancel]")
+		statusNotice = m.styles.PromptText.Render("Save? [y/s: default, S: choose dir, w: open with, n: cancel]")
 	} else if m.confirmDelete {
 		promptText := "Delete message for you? (y/N)"
 		if len(m.pendingDeleteMultiMsgs) > 0 {
@@ -5542,19 +5568,80 @@ func (m *Model) renderChatView() []string {
 		statusNotice = m.styles.PromptText.Render(newMsgNotice)
 	}
 
-	if dynamicHelp != "" && statusNotice != "" {
-		if lipgloss.Width(dynamicHelp)+3+lipgloss.Width(statusNotice) <= cw {
-			lines = append(lines, m.styles.Help.Render(dynamicHelp)+" · "+statusNotice)
-		} else {
-			lines = append(lines, statusNotice)
+	m.input.SetWidth(max(20, cw-6))
+	inputLines := strings.Split(m.input.View(), "\n")
+
+	// Estimate footer height before sizing msgLines so wrapped hints never clip off-screen.
+	previewFooterLines := func(scrollExtra string) []string {
+		help := dynamicHelp
+		if help != "" && scrollExtra != "" {
+			help = help + " " + scrollExtra
+		} else if help == "" && scrollExtra != "" {
+			help = strings.TrimPrefix(scrollExtra, " · ")
 		}
-	} else if dynamicHelp != "" {
-		lines = append(lines, m.styles.Help.Render(dynamicHelp))
-	} else if statusNotice != "" {
-		lines = append(lines, statusNotice)
-	} else {
+		if help != "" && statusNotice != "" {
+			if lipgloss.Width(help)+3+lipgloss.Width(statusNotice) <= cw {
+				return []string{m.styles.Help.Render(help) + " · " + statusNotice}
+			}
+			return wrapStyledLine(statusNotice, cw)
+		} else if help != "" {
+			wrapped := wrapHelpParts(help, cw)
+			out := make([]string, len(wrapped))
+			for i, wl := range wrapped {
+				out[i] = m.styles.Help.Render(wl)
+			}
+			return out
+		} else if statusNotice != "" {
+			return wrapStyledLine(statusNotice, cw)
+		}
+		return []string{""}
+	}
+
+	// Pass 1: estimate with current scroll state so availH accounts for wrapped footer lines.
+	initialScrollInfo := ""
+	if m.chatScrollOffset > 0 {
+		initialScrollInfo = fmt.Sprintf(" · [PgUp/PgDn] (%d lines up)", m.chatScrollOffset)
+	}
+	footerLines := previewFooterLines(initialScrollInfo)
+	extraFooterH := max(0, len(footerLines)-1)
+
+	inputH := len(inputLines) + replyBarLines + editBarLines + len(mentionHintLines) + extraFooterH
+	availH := max(1, m.maxCanvasHeight()-5-inputH)
+	m.chatScrollOffset = max(0, min(m.chatScrollOffset, len(msgLines)-availH))
+	if m.chatScrollOffset == 0 || m.selectedMsgIdx < 0 {
+		m.navNewMsgCount = 0
+	}
+	end := len(msgLines) - m.chatScrollOffset
+	start := max(0, end-availH)
+	lines = append(lines, msgLines[start:end]...)
+
+	scrollInfo := ""
+	if m.chatScrollOffset > 0 {
+		scrollInfo = fmt.Sprintf(" · [PgUp/PgDn] (%d lines up)", m.chatScrollOffset)
+	}
+	if scrollInfo != initialScrollInfo {
+		footerLines = previewFooterLines(scrollInfo)
+	}
+
+	// Pad with blank lines if fewer than availH
+	renderedMsgLines := len(lines) - 3
+	for k := renderedMsgLines; k < availH; k++ {
 		lines = append(lines, "")
 	}
+
+	// One line padding on top of the message box / reply bar / edit bar
+	lines = append(lines, "")
+	if replyBarStr != "" {
+		lines = append(lines, replyBarStr)
+	} else if editBarStr != "" {
+		lines = append(lines, editBarStr)
+	}
+	lines = append(lines, inputLines...)
+	if len(mentionHintLines) > 0 {
+		lines = append(lines, mentionHintLines...)
+	}
+
+	lines = append(lines, footerLines...)
 
 	return lines
 }
@@ -5949,6 +6036,65 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func (m *Model) maybeNotifyUnfocused(msg domain.Message, isArchived bool) {
+	if m.cfg == nil {
+		return
+	}
+	if !m.cfg.GetNotificationConfig().NotifyWhenUnfocused {
+		return
+	}
+	focused := m.terminalFocused
+	if focused {
+		if osFocused, ok := osTerminalFocusedFunc(); ok {
+			focused = osFocused
+		}
+	}
+	if focused {
+		return
+	}
+	if msg.IsFromMe || msg.IsRevoke || msg.Type == domain.MessageTypeReaction {
+		return
+	}
+	if m.adapter != nil && m.adapter.IsChatMuted(msg.ChatID) {
+		return
+	}
+	if isArchived && !msg.MentionsMe() {
+		return
+	}
+	cfg := m.cfg
+	go notifyUnfocusedFunc(cfg, msg)
+}
+
+func wrapHelpParts(raw string, maxWidth int) []string {
+	if maxWidth <= 0 || lipgloss.Width(raw) <= maxWidth {
+		return []string{raw}
+	}
+	parts := strings.Split(raw, " · ")
+	if len(parts) <= 1 {
+		return strings.Split(lipgloss.NewStyle().Width(maxWidth).Render(raw), "\n")
+	}
+	var lines []string
+	cur := parts[0]
+	for _, p := range parts[1:] {
+		cand := cur + " · " + p
+		if lipgloss.Width(cand) <= maxWidth {
+			cur = cand
+		} else {
+			lines = append(lines, cur)
+			cur = p
+		}
+	}
+	lines = append(lines, cur)
+	return lines
+}
+
+func wrapStyledLine(s string, maxWidth int) []string {
+	if maxWidth <= 0 || lipgloss.Width(s) <= maxWidth {
+		return []string{s}
+	}
+	return strings.Split(lipgloss.NewStyle().Width(maxWidth).Render(s), "\n")
 }
 
 func (m *Model) previewMediaCmd(msg domain.Message) tea.Cmd {
@@ -6926,7 +7072,15 @@ func isTerminalViewer(cmdStr string) bool {
 	if len(fields) == 0 {
 		return false
 	}
-	base := strings.ToLower(filepath.Base(fields[0]))
+	// Handle both Unix '/' and Windows '\' separators regardless of host OS.
+	exe := strings.Trim(fields[0], `"'`)
+	if idx := strings.LastIndexAny(exe, `/\`); idx != -1 {
+		exe = exe[idx+1:]
+	}
+	base := strings.ToLower(exe)
+	for _, ext := range []string{".exe", ".cmd", ".bat"} {
+		base = strings.TrimSuffix(base, ext)
+	}
 	for _, term := range knownTerminalViewers {
 		if base == term {
 			return true
