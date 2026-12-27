@@ -1105,6 +1105,10 @@ func TestConfigFlowSequencesAndDocMarkers(t *testing.T) {
 	if err := cfg1.AddPinChat("alice@s.whatsapp.net"); err != nil {
 		t.Fatalf("AddPinChat err: %v", err)
 	}
+	emptyFlowData, _ := os.ReadFile(emptyFlow)
+	if string(emptyFlowData) != "pin: [\"alice@s.whatsapp.net\"]\n" {
+		t.Errorf("expected flow sequence preserved for pin: [], got %q", string(emptyFlowData))
+	}
 	reloaded1, err := Load(emptyFlow)
 	if err != nil {
 		t.Fatalf("reload empty_flow err: %v", err)

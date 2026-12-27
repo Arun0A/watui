@@ -1473,15 +1473,10 @@ func addChatToSection(targetPath, sectionName string, sectionRegex, commentedReg
 						break
 					}
 				}
-				if len(items) == 0 {
-					newLines = append(newLines, key+":"+suffix)
-					newLines = append(newLines, fmt.Sprintf("  - %q", chatID))
-				} else {
-					if !foundInFile {
-						items = append(items, chatID)
-					}
-					newLines = append(newLines, key+": "+formatFlowSequence(items)+suffix)
+				if !foundInFile {
+					items = append(items, chatID)
 				}
+				newLines = append(newLines, key+": "+formatFlowSequence(items)+suffix)
 				inserted = true
 				continue
 			}
