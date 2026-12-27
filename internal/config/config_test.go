@@ -1113,9 +1113,9 @@ func TestConfigFlowSequencesAndDocMarkers(t *testing.T) {
 		t.Errorf("expected alice pinned")
 	}
 
-	// 2. Non-empty flow sequence: mute: ["alice@s.whatsapp.net"]
+	// 2. Non-empty flow sequence: mute: ["alice@s.whatsapp.net"] # [keep comment]
 	flowFile := filepath.Join(tmpDir, "flow.yml")
-	if err := os.WriteFile(flowFile, []byte("mute: [\"alice@s.whatsapp.net\"] # keep comment\n"), 0644); err != nil {
+	if err := os.WriteFile(flowFile, []byte("mute: [\"alice@s.whatsapp.net\"] # [keep comment]\n"), 0644); err != nil {
 		t.Fatalf("write err: %v", err)
 	}
 	cfg2, err := Load(flowFile)
@@ -1141,6 +1141,10 @@ func TestConfigFlowSequencesAndDocMarkers(t *testing.T) {
 	}
 	if reloaded2b.IsMuted("alice@s.whatsapp.net") || !reloaded2b.IsMuted("bob@s.whatsapp.net") {
 		t.Errorf("expected only bob muted after remove, got %v", reloaded2b.GetMuted())
+	}
+	flowData, _ := os.ReadFile(flowFile)
+	if !strings.Contains(string(flowData), "# [keep comment]") {
+		t.Errorf("expected trailing comment with brackets preserved, got:\n%s", string(flowData))
 	}
 
 	// 3. Leading YAML document marker --- (both at line 1 and after leading comments)

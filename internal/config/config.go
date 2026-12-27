@@ -1273,11 +1273,11 @@ var yamlSeqItemLineRegex = regexp.MustCompile(`^([ ]*)-(?:[ \t]+(.*)|[ \t]*)$`)
 var (
 	muteSectionRegex   = regexp.MustCompile(`^(mute|muted):\s*(#.*)?$`)
 	commentedMuteRegex = regexp.MustCompile(`^#\s*(mute|muted):\s*(#.*)?$`)
-	muteFlowRegex      = regexp.MustCompile(`^(mute|muted):\s*(\[.*\])\s*(#.*)?$`)
+	muteFlowRegex      = regexp.MustCompile(`^(mute|muted):\s*(\[.*)$`)
 
 	pinSectionRegex   = regexp.MustCompile(`^(pin|pinned):\s*(#.*)?$`)
 	commentedPinRegex = regexp.MustCompile(`^#\s*(pin|pinned):\s*(#.*)?$`)
-	pinFlowRegex      = regexp.MustCompile(`^(pin|pinned):\s*(\[.*\])\s*(#.*)?$`)
+	pinFlowRegex      = regexp.MustCompile(`^(pin|pinned):\s*(\[.*)$`)
 )
 
 func defaultLineEnding() string {
@@ -1384,6 +1384,23 @@ func extractSeqItemValue(raw string) (string, bool) {
 	return strings.Trim(rest, `"'`), true
 }
 
+func parseFlowSequenceLine(line string, flowRegex *regexp.Regexp) (key, comment string, items []string, ok bool) {
+	m := flowRegex.FindStringSubmatch(line)
+	if m == nil {
+		return "", "", nil, false
+	}
+	rawWithoutComment := stripInlineYAMLComment(m[2])
+	comment = strings.TrimSpace(m[2][len(rawWithoutComment):])
+	rawFlow := strings.TrimSpace(rawWithoutComment)
+	if !strings.HasPrefix(rawFlow, "[") || !strings.HasSuffix(rawFlow, "]") {
+		return "", "", nil, false
+	}
+	if err := yaml.Unmarshal([]byte(rawFlow), &items); err != nil {
+		return "", "", nil, false
+	}
+	return m[1], comment, items, true
+}
+
 func formatFlowSequence(items []string) string {
 	quoted := make([]string, len(items))
 	for i, item := range items {
@@ -1444,34 +1461,29 @@ func addChatToSection(targetPath, sectionName string, sectionRegex, commentedReg
 			continue
 		}
 		if !inserted {
-			if m := flowRegex.FindStringSubmatch(line); m != nil {
-				var items []string
-				if err := yaml.Unmarshal([]byte(m[2]), &items); err == nil {
-					key := m[1]
-					comment := m[3]
-					suffix := ""
-					if comment != "" {
-						suffix = " " + comment
-					}
-					foundInFile := false
-					for _, item := range items {
-						if strings.TrimSpace(item) == chatID {
-							foundInFile = true
-							break
-						}
-					}
-					if len(items) == 0 {
-						newLines = append(newLines, key+":"+suffix)
-						newLines = append(newLines, fmt.Sprintf("  - %q", chatID))
-					} else {
-						if !foundInFile {
-							items = append(items, chatID)
-						}
-						newLines = append(newLines, key+": "+formatFlowSequence(items)+suffix)
-					}
-					inserted = true
-					continue
+			if key, comment, items, ok := parseFlowSequenceLine(line, flowRegex); ok {
+				suffix := ""
+				if comment != "" {
+					suffix = " " + comment
 				}
+				foundInFile := false
+				for _, item := range items {
+					if strings.TrimSpace(item) == chatID {
+						foundInFile = true
+						break
+					}
+				}
+				if len(items) == 0 {
+					newLines = append(newLines, key+":"+suffix)
+					newLines = append(newLines, fmt.Sprintf("  - %q", chatID))
+				} else {
+					if !foundInFile {
+						items = append(items, chatID)
+					}
+					newLines = append(newLines, key+": "+formatFlowSequence(items)+suffix)
+				}
+				inserted = true
+				continue
 			}
 		}
 		newLines = append(newLines, line)
@@ -1557,25 +1569,22 @@ func removeChatFromSection(targetPath string, sectionRegex, flowRegex *regexp.Re
 			continue
 		}
 
-		if m := flowRegex.FindStringSubmatch(line); m != nil {
+		if key, comment, items, ok := parseFlowSequenceLine(line, flowRegex); ok {
 			inSection = false
-			var items []string
-			if err := yaml.Unmarshal([]byte(m[2]), &items); err == nil {
-				remaining := make([]string, 0, len(items))
-				for _, item := range items {
-					trimmedItem := strings.TrimSpace(item)
-					if trimmedItem == chatID || MatchTarget(trimmedItem, chatID, chatNames...) {
-						continue
-					}
-					remaining = append(remaining, item)
+			remaining := make([]string, 0, len(items))
+			for _, item := range items {
+				trimmedItem := strings.TrimSpace(item)
+				if trimmedItem == chatID || MatchTarget(trimmedItem, chatID, chatNames...) {
+					continue
 				}
-				suffix := ""
-				if m[3] != "" {
-					suffix = " " + m[3]
-				}
-				newLines = append(newLines, m[1]+": "+formatFlowSequence(remaining)+suffix)
-				continue
+				remaining = append(remaining, item)
 			}
+			suffix := ""
+			if comment != "" {
+				suffix = " " + comment
+			}
+			newLines = append(newLines, key+": "+formatFlowSequence(remaining)+suffix)
+			continue
 		}
 
 		if inSection {
