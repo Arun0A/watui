@@ -4735,15 +4735,24 @@ func (a *Adapter) handleEvent(rawEvt interface{}) {
 			if chatJID.Server == "lid" {
 				if pn := a.ResolveLIDToPhone(chatJID.User); pn != "" {
 					chatJID = types.NewJID(pn, types.DefaultUserServer)
+				} else if !evt.Info.IsGroup && evt.Info.SenderAlt.Server == types.DefaultUserServer {
+					chatJID = evt.Info.SenderAlt.ToNonAD()
+				} else if !evt.Info.IsGroup && evt.Info.RecipientAlt.Server == types.DefaultUserServer {
+					chatJID = evt.Info.RecipientAlt.ToNonAD()
 				}
 			}
 			senderJID := evt.Info.Sender.ToNonAD()
 			if senderJID.Server == "lid" {
 				if pn := a.ResolveLIDToPhone(senderJID.User); pn != "" {
 					senderJID = types.NewJID(pn, types.DefaultUserServer)
+				} else if evt.Info.SenderAlt.Server == types.DefaultUserServer {
+					senderJID = evt.Info.SenderAlt.ToNonAD()
 				}
 			}
 			senderName := a.resolveParticipantName(evt.Info.Sender.String(), evt.Info.PushName)
+			if senderName == "" {
+				senderName = a.resolveParticipantName(senderJID.String(), evt.Info.PushName)
+			}
 			if senderName == "" {
 				if evt.Info.PushName != "" {
 					senderName = evt.Info.PushName
@@ -5100,6 +5109,27 @@ func extractQuotedInfo(m *waE2E.Message) (string, string, string) {
 	return "", "", ""
 }
 
+func hasDownloadableMedia(m *waE2E.Message) bool {
+	m = unwrapMessage(m)
+	if m == nil {
+		return false
+	}
+	switch {
+	case m.ImageMessage != nil:
+		return m.ImageMessage.GetDirectPath() != "" || m.ImageMessage.GetURL() != ""
+	case m.VideoMessage != nil:
+		return m.VideoMessage.GetDirectPath() != "" || m.VideoMessage.GetURL() != ""
+	case m.AudioMessage != nil:
+		return m.AudioMessage.GetDirectPath() != "" || m.AudioMessage.GetURL() != ""
+	case m.DocumentMessage != nil:
+		return m.DocumentMessage.GetDirectPath() != "" || m.DocumentMessage.GetURL() != ""
+	case m.StickerMessage != nil:
+		return m.StickerMessage.GetDirectPath() != "" || m.StickerMessage.GetURL() != ""
+	default:
+		return false
+	}
+}
+
 func (a *Adapter) extractDomainMessage(evt *events.Message) (domain.Message, bool) {
 	isViewOnce := evt.IsViewOnce || isViewOnceMessage(evt.Message) || isViewOnceMessage(evt.RawMessage)
 	body, msgType, ok := extractMessageContent(evt.Message)
@@ -5111,12 +5141,19 @@ func (a *Adapter) extractDomainMessage(evt *events.Message) (domain.Message, boo
 		} else {
 			return domain.Message{}, false
 		}
+	} else if isViewOnce && msgType != domain.MessageTypeText && msgType != domain.MessageTypeReaction && !hasDownloadableMedia(evt.Message) {
+		body = "(open on phone to view)"
+		msgType = domain.MessageTypeText
 	}
 
 	chatJID := evt.Info.Chat.ToNonAD()
 	if chatJID.Server == "lid" {
 		if pn := a.ResolveLIDToPhone(chatJID.User); pn != "" {
 			chatJID = types.NewJID(pn, types.DefaultUserServer)
+		} else if !evt.Info.IsGroup && evt.Info.SenderAlt.Server == types.DefaultUserServer {
+			chatJID = evt.Info.SenderAlt.ToNonAD()
+		} else if !evt.Info.IsGroup && evt.Info.RecipientAlt.Server == types.DefaultUserServer {
+			chatJID = evt.Info.RecipientAlt.ToNonAD()
 		}
 	}
 
@@ -5124,6 +5161,8 @@ func (a *Adapter) extractDomainMessage(evt *events.Message) (domain.Message, boo
 	if senderJID.Server == "lid" {
 		if pn := a.ResolveLIDToPhone(senderJID.User); pn != "" {
 			senderJID = types.NewJID(pn, types.DefaultUserServer)
+		} else if evt.Info.SenderAlt.Server == types.DefaultUserServer {
+			senderJID = evt.Info.SenderAlt.ToNonAD()
 		}
 	}
 

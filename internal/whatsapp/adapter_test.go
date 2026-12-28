@@ -2267,4 +2267,40 @@ func TestUndecryptableViewOnceMessage(t *testing.T) {
 	if !webOK || !webDomainMsg.IsViewOnce || webDomainMsg.Body != "(open on phone to view)" {
 		t.Fatalf("expected history sync view-once placeholder, got ok=%v msg=%+v", webOK, webDomainMsg)
 	}
+
+	// 5. Unavailable view_once with @lid JID + SenderAlt fallback -> resolves to phone JID
+	lidJID := types.NewJID("9988776655", types.HiddenUserServer)
+	adapter.handleEvent(&events.UndecryptableMessage{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:      lidJID,
+				Sender:    lidJID,
+				SenderAlt: chatJID,
+			},
+			ID:        "VO_LID_1",
+			Timestamp: ts,
+		},
+		IsUnavailable:   true,
+		UnavailableType: events.UnavailableTypeViewOnce,
+	})
+	if len(got) != 2 || got[1].ChatID != chatJID.String() || !got[1].IsViewOnce {
+		t.Fatalf("expected @lid view-once to resolve via SenderAlt to %s, got %+v", chatJID.String(), got)
+	}
+
+	// 6. Stripped view-once ImageMessage without DirectPath/URL -> falls back to phone-only placeholder
+	trueVal := true
+	strippedMsg, strippedOK := adapter.extractDomainMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID},
+			ID:            "VO_STRIPPED_1",
+			Timestamp:     ts,
+		},
+		Message: &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{ViewOnce: &trueVal},
+		},
+		IsViewOnce: true,
+	})
+	if !strippedOK || !strippedMsg.IsViewOnce || strippedMsg.Type != domain.MessageTypeText || strippedMsg.Body != "(open on phone to view)" {
+		t.Fatalf("expected stripped view-once image to fall back cleanly, got ok=%v msg=%+v", strippedOK, strippedMsg)
+	}
 }
