@@ -4854,10 +4854,6 @@ func (m *Model) maxCanvasHeight() int {
 	return max(8, min(30, m.height-4))
 }
 
-func (m *Model) maxVisibleChats() int {
-	return m.maxVisibleChatsWithFooter(1)
-}
-
 func (m *Model) maxVisibleChatsWithFooter(footerH int) int {
 	ch := m.maxCanvasHeight()
 	// Header (3) + Footer (footerH). Each chat is 3 lines.
