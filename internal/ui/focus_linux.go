@@ -35,26 +35,38 @@ func parseProcStatPPID(statLine string) (int, bool) {
 	return ppid, true
 }
 
-func getLinuxAncestorPIDs() map[int]bool {
+func addLinuxAncestors(dst map[int]bool, startPID int) {
+	pid := startPID
+	for pid > 1 && !dst[pid] {
+		dst[pid] = true
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			break
+		}
+		ppid, ok := parseProcStatPPID(string(data))
+		if !ok {
+			break
+		}
+		pid = ppid
+	}
+}
+
+func getLinuxAncestorPIDs(extraPIDs []int) map[int]bool {
 	linuxAncestorsOnce.Do(func() {
 		linuxAncestorPIDs = make(map[int]bool)
-		pid := os.Getpid()
-		seen := make(map[int]bool)
-		for pid > 1 && !seen[pid] {
-			seen[pid] = true
-			linuxAncestorPIDs[pid] = true
-			data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-			if err != nil {
-				break
-			}
-			ppid, ok := parseProcStatPPID(string(data))
-			if !ok {
-				break
-			}
-			pid = ppid
-		}
+		addLinuxAncestors(linuxAncestorPIDs, os.Getpid())
 	})
-	return linuxAncestorPIDs
+	if len(extraPIDs) == 0 {
+		return linuxAncestorPIDs
+	}
+	merged := make(map[int]bool, len(linuxAncestorPIDs)+len(extraPIDs)*4)
+	for k, v := range linuxAncestorPIDs {
+		merged[k] = v
+	}
+	for _, p := range extraPIDs {
+		addLinuxAncestors(merged, p)
+	}
+	return merged
 }
 
 func parseXPropWindowID(out string) (winID string, hasWindow bool, ok bool) {
@@ -83,11 +95,14 @@ func parseXPropPID(out string) (int, bool) {
 }
 
 // osTerminalFocused checks active pane focus in tmux and, on non-Wayland X11 sessions,
-// falls back to comparing _NET_ACTIVE_WINDOW's PID against our terminal process ancestry.
+// compares _NET_ACTIVE_WINDOW's PID against process ancestry (including attached tmux clients).
 // On Wayland and SSH, DECSET 1004 (tea.FocusMsg / tea.BlurMsg) remains authoritative.
 func osTerminalFocused() (focused bool, ok bool) {
-	if tmuxFocused, tmuxOK := checkTmuxPaneFocused(); tmuxOK && !tmuxFocused {
-		return false, true
+	tmuxState := queryTmuxFocusState()
+	if tmuxState.inTmux {
+		if !tmuxState.paneActive || len(tmuxState.clientPIDs) == 0 {
+			return false, true
+		}
 	}
 	if isSSHOrHeadlessTerminal() || os.Getenv("WAYLAND_DISPLAY") != "" || os.Getenv("DISPLAY") == "" {
 		return true, false
@@ -121,5 +136,5 @@ func osTerminalFocused() (focused bool, ok bool) {
 	if !ok {
 		return true, false
 	}
-	return getLinuxAncestorPIDs()[fgPID], true
+	return getLinuxAncestorPIDs(tmuxState.clientPIDs)[fgPID], true
 }

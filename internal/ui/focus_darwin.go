@@ -17,28 +17,40 @@ var (
 	darwinAncestorPIDs  map[int]bool
 )
 
-func getDarwinAncestorPIDs() map[int]bool {
+func addDarwinAncestors(dst map[int]bool, startPID int) {
+	pid := startPID
+	for pid > 1 && !dst[pid] {
+		dst[pid] = true
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		out, err := exec.CommandContext(ctx, "/bin/ps", "-o", "ppid=", "-p", strconv.Itoa(pid)).Output()
+		cancel()
+		if err != nil {
+			break
+		}
+		ppid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err != nil || ppid <= 0 {
+			break
+		}
+		pid = ppid
+	}
+}
+
+func getDarwinAncestorPIDs(extraPIDs []int) map[int]bool {
 	darwinAncestorsOnce.Do(func() {
 		darwinAncestorPIDs = make(map[int]bool)
-		pid := os.Getpid()
-		seen := make(map[int]bool)
-		for pid > 1 && !seen[pid] {
-			seen[pid] = true
-			darwinAncestorPIDs[pid] = true
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-			out, err := exec.CommandContext(ctx, "/bin/ps", "-o", "ppid=", "-p", strconv.Itoa(pid)).Output()
-			cancel()
-			if err != nil {
-				break
-			}
-			ppid, err := strconv.Atoi(strings.TrimSpace(string(out)))
-			if err != nil || ppid <= 0 {
-				break
-			}
-			pid = ppid
-		}
+		addDarwinAncestors(darwinAncestorPIDs, os.Getpid())
 	})
-	return darwinAncestorPIDs
+	if len(extraPIDs) == 0 {
+		return darwinAncestorPIDs
+	}
+	merged := make(map[int]bool, len(darwinAncestorPIDs)+len(extraPIDs)*4)
+	for k, v := range darwinAncestorPIDs {
+		merged[k] = v
+	}
+	for _, p := range extraPIDs {
+		addDarwinAncestors(merged, p)
+	}
+	return merged
 }
 
 func parseLsappinfoPID(out string) (int, bool) {
@@ -54,10 +66,13 @@ func parseLsappinfoPID(out string) (int, bool) {
 }
 
 // osTerminalFocused checks active tmux pane focus and falls back to macOS LaunchServices
-// (lsappinfo) to detect whether the frontmost GUI app owns this terminal session.
+// (lsappinfo) to detect whether the frontmost GUI app owns this terminal or tmux client.
 func osTerminalFocused() (focused bool, ok bool) {
-	if tmuxFocused, tmuxOK := checkTmuxPaneFocused(); tmuxOK && !tmuxFocused {
-		return false, true
+	tmuxState := queryTmuxFocusState()
+	if tmuxState.inTmux {
+		if !tmuxState.paneActive || len(tmuxState.clientPIDs) == 0 {
+			return false, true
+		}
 	}
 	if isSSHOrHeadlessTerminal() {
 		return true, false
@@ -84,5 +99,5 @@ func osTerminalFocused() (focused bool, ok bool) {
 	if !ok {
 		return true, false
 	}
-	return getDarwinAncestorPIDs()[fgPID], true
+	return getDarwinAncestorPIDs(tmuxState.clientPIDs)[fgPID], true
 }

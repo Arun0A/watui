@@ -4,24 +4,29 @@ package ui
 
 import "testing"
 
-func TestParseTmuxActiveOutput(t *testing.T) {
+func TestParseTmuxFocusHelpers(t *testing.T) {
 	cases := []struct {
 		out         string
-		wantFocused bool
+		wantActive  bool
+		wantSession string
 		wantOK      bool
 	}{
-		{"1 1\n", true, true},
-		{"0 1\n", false, true},
-		{"1 0\n", false, true},
-		{"0 0\n", false, true},
-		{"bad", true, false},
-		{"", true, false},
+		{"1 1 main\n", true, "main", true},
+		{"0 1 main\n", false, "main", true},
+		{"1 0 4\n", false, "4", true},
+		{"bad", true, "", false},
+		{"", true, "", false},
 	}
 	for _, tc := range cases {
-		gotFocused, gotOK := parseTmuxActiveOutput(tc.out)
-		if gotFocused != tc.wantFocused || gotOK != tc.wantOK {
-			t.Errorf("parseTmuxActiveOutput(%q) = (%v, %v), want (%v, %v)",
-				tc.out, gotFocused, gotOK, tc.wantFocused, tc.wantOK)
+		gotActive, gotSess, gotOK := parseTmuxPaneState(tc.out)
+		if gotActive != tc.wantActive || gotSess != tc.wantSession || gotOK != tc.wantOK {
+			t.Errorf("parseTmuxPaneState(%q) = (%v, %q, %v), want (%v, %q, %v)",
+				tc.out, gotActive, gotSess, gotOK, tc.wantActive, tc.wantSession, tc.wantOK)
 		}
+	}
+
+	pids := parseTmuxClientPIDs("8538\n94251\ninvalid\n")
+	if len(pids) != 2 || pids[0] != 8538 || pids[1] != 94251 {
+		t.Errorf("parseTmuxClientPIDs() = %v, want [8538 94251]", pids)
 	}
 }
