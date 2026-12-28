@@ -2249,4 +2249,22 @@ func TestUndecryptableViewOnceMessage(t *testing.T) {
 	if !ok || !dMsg.IsViewOnce || dMsg.Body == "" {
 		t.Fatalf("expected view-once placeholder from empty evt.IsViewOnce message, got ok=%v msg=%+v", ok, dMsg)
 	}
+
+	// 4. History sync (extractWebMessage) with ViewOnceMessageV2 containing empty inner payload -> emitted with placeholder
+	msgID := "VO_HIST_1"
+	msgTs := uint64(ts.Unix())
+	webDomainMsg, webOK := adapter.extractWebMessage(chatJID.String(), &waWeb.WebMessageInfo{
+		Key: &waCommon.MessageKey{
+			ID: &msgID,
+		},
+		MessageTimestamp: &msgTs,
+		Message: &waE2E.Message{
+			ViewOnceMessageV2: &waE2E.FutureProofMessage{
+				Message: &waE2E.Message{},
+			},
+		},
+	})
+	if !webOK || !webDomainMsg.IsViewOnce || webDomainMsg.Body != "(open on phone to view)" {
+		t.Fatalf("expected history sync view-once placeholder, got ok=%v msg=%+v", webOK, webDomainMsg)
+	}
 }

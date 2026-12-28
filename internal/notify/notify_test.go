@@ -230,4 +230,16 @@ func TestFormatNotificationViewOnce(t *testing.T) {
 	if !strings.HasPrefix(body, "[1 time message] ") {
 		t.Errorf("expected body to start with '[1 time message] ', got %q", body)
 	}
+
+	emptyViewOnce := domain.Message{
+		ChatID:     "123@s.whatsapp.net",
+		SenderName: "Alice",
+		Type:       domain.MessageTypeText,
+		Body:       "",
+		IsViewOnce: true,
+	}
+	_, emptyBody := FormatNotification(emptyViewOnce)
+	if emptyBody != "[1 time message] New message" {
+		t.Errorf("expected '[1 time message] New message', got %q", emptyBody)
+	}
 }

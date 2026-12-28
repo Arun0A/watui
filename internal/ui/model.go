@@ -3577,7 +3577,11 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 			if m.selectedMsgIdx < len(m.activeMsgs) {
 				target := m.activeMsgs[m.selectedMsgIdx]
 				if !target.IsMedia() {
-					m.previewStatus = "Selected message has no media"
+					if target.IsViewOnce {
+						m.previewStatus = "1-time message can only be opened on your phone"
+					} else {
+						m.previewStatus = "Selected message has no media"
+					}
 					return nil
 				}
 				m.confirmSave = false
@@ -3599,7 +3603,11 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 			if m.selectedMsgIdx < len(m.activeMsgs) {
 				target := m.activeMsgs[m.selectedMsgIdx]
 				if !target.IsMedia() {
-					m.previewStatus = "Selected message has no media"
+					if target.IsViewOnce {
+						m.previewStatus = "1-time message can only be opened on your phone"
+					} else {
+						m.previewStatus = "Selected message has no media"
+					}
 					return nil
 				}
 				m.confirmSave = false
@@ -5013,11 +5021,11 @@ func (m *Model) renderUnreadListView() []string {
 				}
 
 				if last.IsRevoke {
-					clean = "[Deleted for everyone] " + clean
+					clean = strings.TrimSpace("[Deleted for everyone] " + clean)
 				} else if last.IsViewOnce {
-					clean = "[1 time message] " + clean
+					clean = strings.TrimSpace("[1 time message] " + clean)
 				} else if last.IsEdit {
-					clean = "[EDIT] " + clean
+					clean = strings.TrimSpace("[EDIT] " + clean)
 				}
 
 				lastMsg = clean

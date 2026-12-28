@@ -76,8 +76,12 @@ func FormatNotification(msg domain.Message) (string, string) {
 	}
 
 	body := strings.TrimSpace(msg.Body)
-	if body == "" && msg.IsMedia() {
-		body = fmt.Sprintf("[%s]", msg.Type)
+	if body == "" {
+		if msg.IsMedia() {
+			body = fmt.Sprintf("[%s]", msg.Type)
+		} else {
+			body = "New message"
+		}
 	}
 	if msg.IsViewOnce {
 		body = "[1 time message] " + body
@@ -91,9 +95,6 @@ func FormatNotification(msg domain.Message) (string, string) {
 	r := []rune(body)
 	if len(r) > 150 {
 		body = string(r[:147]) + "..."
-	}
-	if body == "" {
-		body = "New message"
 	}
 
 	return title, body

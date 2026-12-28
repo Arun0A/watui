@@ -5213,9 +5213,16 @@ func (a *Adapter) extractWebMessage(chatID string, webMsg *waWeb.WebMessageInfo)
 	if webMsg.Message == nil {
 		return domain.Message{}, false
 	}
+	isViewOnce := isViewOnceMessage(webMsg.Message)
 	body, msgType, ok := extractMessageContent(webMsg.Message)
 	if !ok {
-		return domain.Message{}, false
+		if isViewOnce {
+			body = "(open on phone to view)"
+			msgType = domain.MessageTypeText
+			ok = true
+		} else {
+			return domain.Message{}, false
+		}
 	}
 
 	sender := chatID
@@ -5343,7 +5350,7 @@ func (a *Adapter) extractWebMessage(chatID string, webMsg *waWeb.WebMessageInfo)
 		QuotedSender:  qSenderName,
 		MentionedJIDs: mentionedJIDs,
 		IsMentioned:   isMentioned,
-		IsViewOnce:    isViewOnceMessage(webMsg.Message),
+		IsViewOnce:    isViewOnce,
 	}, true
 }
 
