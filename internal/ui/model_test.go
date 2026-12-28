@@ -6671,7 +6671,7 @@ func TestUnfocusedNotificationFocusEvents(t *testing.T) {
 	}
 	model := NewModel(context.Background(), &mockAdapter{}, cfg)
 
-	// 1. In ViewUnreadList while terminal IS focused -> SHOULD notify (not viewing that chat)
+	// 1. In ViewUnreadList while terminal IS focused -> should NOT notify
 	model.handleIncomingMessage(domain.Message{
 		ID:         "F0",
 		ChatID:     "alice@s.whatsapp.net",
@@ -6682,36 +6682,30 @@ func TestUnfocusedNotificationFocusEvents(t *testing.T) {
 	})
 	select {
 	case m := <-notifiedCh:
-		if m.ID != "F0" {
-			t.Fatalf("expected notification for F0 in unread list, got %q", m.ID)
-		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatalf("expected notification when on unread list even if terminal is focused")
+		t.Fatalf("did not expect notification in unread list while terminal is focused, got %+v", m)
+	case <-time.After(40 * time.Millisecond):
 	}
 
 	// Open Alice's chat in ViewChat
 	model.view = ViewChat
 	model.activeChatID = "alice@s.whatsapp.net"
 
-	// 2. Focused on Alice's chat -> message from Bob (another chat) SHOULD notify
+	// 2. Focused in ViewChat (Alice) -> message from Bob should NOT notify either
 	model.handleIncomingMessage(domain.Message{
 		ID:         "F_OTHER",
 		ChatID:     "bob@s.whatsapp.net",
 		Sender:     "bob@s.whatsapp.net",
 		SenderName: "Bob",
-		Body:       "message from another chat",
+		Body:       "message from another chat while focused",
 		Timestamp:  time.Now(),
 	})
 	select {
 	case m := <-notifiedCh:
-		if m.ID != "F_OTHER" {
-			t.Fatalf("expected notification for F_OTHER, got %q", m.ID)
-		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatalf("expected notification for another chat while viewing Alice's chat")
+		t.Fatalf("did not expect notification for another chat while terminal is focused, got %+v", m)
+	case <-time.After(40 * time.Millisecond):
 	}
 
-	// 3. Focused on Alice's chat -> message from Alice should NOT notify
+	// 3. Focused in ViewChat (Alice) -> message from Alice should NOT notify
 	model.handleIncomingMessage(domain.Message{
 		ID:         "F1",
 		ChatID:     "alice@s.whatsapp.net",
@@ -6726,7 +6720,7 @@ func TestUnfocusedNotificationFocusEvents(t *testing.T) {
 	case <-time.After(40 * time.Millisecond):
 	}
 
-	// 4. Blur terminal while viewing Alice's chat -> SHOULD notify
+	// 4. Blur terminal while in ViewChat -> SHOULD notify (for both active and other chats)
 	model.Update(tea.BlurMsg{})
 	if model.terminalFocused {
 		t.Fatalf("expected terminalFocused=false after BlurMsg")
@@ -6748,7 +6742,24 @@ func TestUnfocusedNotificationFocusEvents(t *testing.T) {
 		t.Fatalf("expected notification while terminal is blurred")
 	}
 
-	// 5. Focus terminal again on Alice's chat -> should NOT notify
+	model.handleIncomingMessage(domain.Message{
+		ID:         "F2_BOB",
+		ChatID:     "bob@s.whatsapp.net",
+		Sender:     "bob@s.whatsapp.net",
+		SenderName: "Bob",
+		Body:       "from bob while blurred",
+		Timestamp:  time.Now(),
+	})
+	select {
+	case m := <-notifiedCh:
+		if m.ID != "F2_BOB" {
+			t.Fatalf("expected notification for F2_BOB, got %q", m.ID)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected notification from Bob while terminal is blurred")
+	}
+
+	// 5. Focus terminal again -> should NOT notify
 	model.Update(tea.FocusMsg{})
 	if !model.terminalFocused {
 		t.Fatalf("expected terminalFocused=true after FocusMsg")
@@ -6763,11 +6774,12 @@ func TestUnfocusedNotificationFocusEvents(t *testing.T) {
 	})
 	select {
 	case m := <-notifiedCh:
-		t.Fatalf("did not expect notification after FocusMsg on active chat, got %+v", m)
+		t.Fatalf("did not expect notification after FocusMsg, got %+v", m)
 	case <-time.After(40 * time.Millisecond):
 	}
 
-	// 6. Windows OS focus fallback path on active chat
+	// 6. OS focus fallback path (Windows/X11/macOS): even if Bubble Tea keeps terminalFocused=true,
+	// osTerminalFocusedFunc returning (false, true) triggers notification.
 	osTerminalFocusedFunc = func() (bool, bool) { return false, true }
 	model.handleIncomingMessage(domain.Message{
 		ID:         "F4",
