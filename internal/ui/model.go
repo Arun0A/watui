@@ -140,11 +140,12 @@ type Model struct {
 	reactTargetMsg        *domain.Message
 
 	// App state
-	status          domain.ConnectionStatus
-	previewStatus   string
-	width           int
-	height          int
-	terminalFocused bool
+	status              domain.ConnectionStatus
+	previewStatus       string
+	width               int
+	height              int
+	terminalFocused     bool
+	pendingReadReceipts []pendingReadReceipt
 
 	msgChan       chan domain.Message
 	statusChan    chan domain.ConnectionStatus
@@ -278,6 +279,12 @@ type multiMessagesSavedMsg struct {
 type saveLocationPickedMsg struct {
 	ChosenPath string
 	SaveTarget saveTargetData
+}
+
+type pendingReadReceipt struct {
+	chatID string
+	sender string
+	msgID  string
 }
 
 type saveTargetData struct {
@@ -876,6 +883,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.FocusMsg:
 		m.terminalFocused = true
+		if m.view == ViewChat && m.activeChatID != "" {
+			m.flushPendingReadReceipts(m.activeChatID)
+		}
 		return m, nil
 
 	case tea.BlurMsg:
@@ -1565,6 +1575,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case ViewUnreadList:
 			cmds = append(cmds, m.updateUnreadList(msg))
 		case ViewChat:
+			if m.activeChatID != "" {
+				m.flushPendingReadReceipts(m.activeChatID)
+			}
 			cmds = append(cmds, m.updateChat(msg))
 		case ViewContactPicker:
 			cmds = append(cmds, m.updateContactPicker(msg))
@@ -2339,9 +2352,19 @@ func (m *Model) handleIncomingMessage(msg domain.Message) {
 			m.appendIncomingChatMessage(msg)
 			m.maybeNotifyUnfocused(msg, isArchived)
 		}
-		go func() {
-			_ = m.adapter.MarkRead(m.ctx, msg.ChatID, msg.Sender, []string{msg.ID})
-		}()
+		if msg.ID != "" && !msg.IsFromMe {
+			if m.shouldMarkReadNowLocked() {
+				go func() {
+					_ = m.adapter.MarkRead(m.ctx, msg.ChatID, msg.Sender, []string{msg.ID})
+				}()
+			} else {
+				m.pendingReadReceipts = append(m.pendingReadReceipts, pendingReadReceipt{
+					chatID: msg.ChatID,
+					sender: msg.Sender,
+					msgID:  msg.ID,
+				})
+			}
+		}
 		if chat, exists := m.unreadChats[msg.ChatID]; exists {
 			foundInChat := false
 			for i := range chat.Messages {
@@ -6046,20 +6069,60 @@ func min(a, b int) int {
 	return b
 }
 
+func (m *Model) shouldMarkReadNowLocked() bool {
+	if !m.terminalFocused {
+		return false
+	}
+	// On Windows, Bubble Tea does not emit FocusMsg/BlurMsg, so use instant Win32 check.
+	if runtime.GOOS == "windows" {
+		if osFocused, ok := osTerminalFocusedFunc(); ok {
+			return osFocused
+		}
+	}
+	return true
+}
+
+func (m *Model) flushPendingReadReceipts(chatID string) {
+	if m.adapter == nil {
+		return
+	}
+	m.mu.Lock()
+	if len(m.pendingReadReceipts) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	var toSend []pendingReadReceipt
+	var remaining []pendingReadReceipt
+	for _, r := range m.pendingReadReceipts {
+		if chatID == "" || r.chatID == chatID || config.MatchTarget(r.chatID, chatID) {
+			toSend = append(toSend, r)
+		} else {
+			remaining = append(remaining, r)
+		}
+	}
+	m.pendingReadReceipts = remaining
+	m.mu.Unlock()
+
+	if len(toSend) == 0 {
+		return
+	}
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	adapter := m.adapter
+	go func() {
+		for _, r := range toSend {
+			_ = adapter.MarkRead(ctx, r.chatID, r.sender, []string{r.msgID})
+		}
+	}()
+}
+
 func (m *Model) maybeNotifyUnfocused(msg domain.Message, isArchived bool) {
 	if m.cfg == nil {
 		return
 	}
 	if !m.cfg.GetNotificationConfig().NotifyWhenUnfocused {
-		return
-	}
-	focused := m.terminalFocused
-	if focused {
-		if osFocused, ok := osTerminalFocusedFunc(); ok {
-			focused = osFocused
-		}
-	}
-	if focused {
 		return
 	}
 	if msg.IsFromMe || msg.IsRevoke || msg.Type == domain.MessageTypeReaction {
@@ -6071,8 +6134,22 @@ func (m *Model) maybeNotifyUnfocused(msg domain.Message, isArchived bool) {
 	if isArchived && !msg.MentionsMe() {
 		return
 	}
-	cfg := m.cfg
-	go notifyUnfocusedFunc(cfg, msg)
+	decFocused := m.terminalFocused
+	cfgSnap := m.cfg.Clone()
+	osCheck := osTerminalFocusedFunc
+	notifyFn := notifyUnfocusedFunc
+	go func() {
+		focused := decFocused
+		if focused && osCheck != nil {
+			if osFocused, ok := osCheck(); ok {
+				focused = osFocused
+			}
+		}
+		if focused {
+			return
+		}
+		notifyFn(cfgSnap, msg)
+	}()
 }
 
 func wrapHelpParts(raw string, maxWidth int) []string {

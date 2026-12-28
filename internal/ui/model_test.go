@@ -50,6 +50,8 @@ type mockAdapter struct {
 	presenceHandler       domain.PresenceHandler
 	receiptHandler        domain.ReceiptHandler
 	reloadConfigCalls     int32
+	markedReadIDs         []string
+	markReadCh            chan []string
 }
 
 func (m *mockAdapter) Connect(ctx context.Context) error { return nil }
@@ -75,8 +77,17 @@ func (m *mockAdapter) GetContacts(ctx context.Context) ([]domain.Contact, error)
 		{JID: "333@s.whatsapp.net", Name: "Charlie Brown"},
 	}, nil
 }
-func (m *mockAdapter) MarkRead(ctx context.Context, c, s string, ids []string) error { return nil }
-func (m *mockAdapter) OnContactsUpdated(h func([]domain.Contact))                    {}
+func (m *mockAdapter) MarkRead(ctx context.Context, c, s string, ids []string) error {
+	m.mu.Lock()
+	m.markedReadIDs = append(m.markedReadIDs, ids...)
+	ch := m.markReadCh
+	m.mu.Unlock()
+	if ch != nil {
+		ch <- append([]string(nil), ids...)
+	}
+	return nil
+}
+func (m *mockAdapter) OnContactsUpdated(h func([]domain.Contact)) {}
 func (m *mockAdapter) GetUnreadMessages(ctx context.Context) ([]domain.Message, error) {
 	return nil, nil
 }
@@ -6734,6 +6745,49 @@ func TestUnfocusedNotificationFocusEvents(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatalf("expected notification when OS focus check reports unfocused")
+	}
+}
+
+func TestUnfocusedActiveChatDefersMarkReadUntilFocus(t *testing.T) {
+	adapter := &mockAdapter{
+		markReadCh: make(chan []string, 4),
+	}
+	cfg := &config.Config{
+		Notifications: config.NotificationConfig{
+			Enabled:             false,
+			NotifyWhenUnfocused: true,
+		},
+	}
+	model := NewModel(context.Background(), adapter, cfg)
+	model.view = ViewChat
+	model.activeChatID = "alice@s.whatsapp.net"
+
+	// Blur terminal -> incoming message in active chat must NOT send MarkRead yet.
+	model.Update(tea.BlurMsg{})
+	model.handleIncomingMessage(domain.Message{
+		ID:         "BLUR_READ_1",
+		ChatID:     "alice@s.whatsapp.net",
+		Sender:     "alice@s.whatsapp.net",
+		SenderName: "Alice",
+		Body:       "hello while away",
+		Timestamp:  time.Now(),
+	})
+
+	select {
+	case ids := <-adapter.markReadCh:
+		t.Fatalf("expected MarkRead to be deferred while blurred, got %v", ids)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Refocus terminal -> deferred MarkRead flushes immediately.
+	model.Update(tea.FocusMsg{})
+	select {
+	case ids := <-adapter.markReadCh:
+		if len(ids) != 1 || ids[0] != "BLUR_READ_1" {
+			t.Fatalf("expected flushed MarkRead for BLUR_READ_1, got %v", ids)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected deferred MarkRead to flush upon FocusMsg")
 	}
 }
 

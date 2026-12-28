@@ -1370,4 +1370,16 @@ notifications:
 	if !aliasCfg.GetNotificationConfig().NotifyWhenUnfocused {
 		t.Errorf("expected notify_when_unfocused true when set under notification alias")
 	}
+
+	// Clone() isolates mutable slices/maps
+	base := &Config{
+		Mute:    []string{"a@s.whatsapp.net"},
+		Preview: PreviewConfig{Extensions: map[string]string{"pdf": "zathura"}},
+	}
+	cloned := base.Clone()
+	base.Mute[0] = "mutated"
+	base.Preview.Extensions["pdf"] = "evince"
+	if cloned.Mute[0] != "a@s.whatsapp.net" || cloned.Preview.Extensions["pdf"] != "zathura" {
+		t.Errorf("Clone() shared mutable state: mute=%v ext=%v", cloned.Mute, cloned.Preview.Extensions)
+	}
 }
