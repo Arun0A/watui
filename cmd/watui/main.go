@@ -448,10 +448,11 @@ func main() {
 	}
 
 	uiModel := ui.NewModel(ctx, adapter, appCfg)
-	p := tea.NewProgram(
-		uiModel,
-		tea.WithAltScreen(),
-	)
+	programOpts := []tea.ProgramOption{tea.WithAltScreen()}
+	if appCfg.GetNotificationConfig().NotifyWhenUnfocused {
+		programOpts = append(programOpts, tea.WithReportFocus())
+	}
+	p := tea.NewProgram(uiModel, programOpts...)
 
 	go func() {
 		<-sigChan

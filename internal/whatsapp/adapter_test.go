@@ -300,6 +300,7 @@ func TestChatHistoryStorageAndCyclicPruning(t *testing.T) {
 		quoted_sender TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
+		is_view_once BOOLEAN,
 		raw_message BLOB,
 		status TEXT
 	);
@@ -403,6 +404,7 @@ func TestMediaCachePersistence(t *testing.T) {
 		quoted_sender TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
+		is_view_once BOOLEAN,
 		raw_message BLOB,
 		status TEXT
 	);
@@ -410,6 +412,7 @@ func TestMediaCachePersistence(t *testing.T) {
 		id TEXT PRIMARY KEY,
 		chat_id TEXT NOT NULL,
 		is_revoke BOOLEAN,
+		is_view_once BOOLEAN,
 		raw_message BLOB
 	);`)
 	if err != nil {
@@ -514,6 +517,7 @@ func TestUnreadReplyRetention(t *testing.T) {
 		quoted_sender TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
+		is_view_once BOOLEAN,
 		raw_message BLOB,
 		status TEXT
 	);
@@ -532,6 +536,7 @@ func TestUnreadReplyRetention(t *testing.T) {
 		quoted_sender TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
+		is_view_once BOOLEAN,
 		raw_message BLOB
 	);`)
 	if err != nil {
@@ -727,6 +732,7 @@ func TestReactMessageHistoryPersistence(t *testing.T) {
 		quoted_sender TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
+		is_view_once BOOLEAN,
 		raw_message BLOB,
 		status TEXT
 	);`)
@@ -739,7 +745,8 @@ func TestReactMessageHistoryPersistence(t *testing.T) {
 		quoted_id TEXT,
 		is_from_me BOOLEAN NOT NULL,
 		type TEXT NOT NULL,
-		is_revoke BOOLEAN
+		is_revoke BOOLEAN,
+		is_view_once BOOLEAN
 	);`)
 	if err != nil {
 		t.Fatalf("Failed to create table: %v", err)
@@ -981,6 +988,7 @@ func TestRevokeMessagePersistenceAndNotification(t *testing.T) {
 		quoted_sender TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
+		is_view_once BOOLEAN,
 		raw_message BLOB,
 		status TEXT
 	);
@@ -999,6 +1007,7 @@ func TestRevokeMessagePersistenceAndNotification(t *testing.T) {
 		quoted_sender TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
+		is_view_once BOOLEAN,
 		raw_message BLOB
 	);`)
 	if err != nil {
@@ -1826,6 +1835,7 @@ func TestHistorySyncArchivedChats(t *testing.T) {
 		quoted_sender TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
+		is_view_once BOOLEAN,
 		raw_message BLOB
 	);`)
 	_, _ = db.Exec(`CREATE TABLE IF NOT EXISTS watui_messages (
@@ -1843,6 +1853,7 @@ func TestHistorySyncArchivedChats(t *testing.T) {
 		quoted_sender TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
+		is_view_once BOOLEAN,
 		raw_message BLOB,
 		status TEXT
 	);`)
@@ -2097,5 +2108,199 @@ func TestClientOutdatedUpdatesConnectionStatus(t *testing.T) {
 	adapter.handleEvent(&events.ClientOutdated{})
 	if status != domain.StatusClientOutdated || adapter.currentStatus != domain.StatusClientOutdated {
 		t.Fatalf("expected client outdated status, got notification %q and adapter status %q", status, adapter.currentStatus)
+	}
+}
+
+func TestIsViewOnceMessage(t *testing.T) {
+	trueVal := true
+	cases := []struct {
+		name string
+		msg  *waE2E.Message
+		want bool
+	}{
+		{
+			name: "ViewOnceMessage wrapper",
+			msg: &waE2E.Message{
+				ViewOnceMessage: &waE2E.FutureProofMessage{
+					Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{}},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "ViewOnceMessageV2 wrapper",
+			msg: &waE2E.Message{
+				ViewOnceMessageV2: &waE2E.FutureProofMessage{
+					Message: &waE2E.Message{VideoMessage: &waE2E.VideoMessage{}},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "ImageMessage ViewOnce flag",
+			msg: &waE2E.Message{
+				ImageMessage: &waE2E.ImageMessage{ViewOnce: &trueVal},
+			},
+			want: true,
+		},
+		{
+			name: "AudioMessage ViewOnce flag inside EphemeralMessage",
+			msg: &waE2E.Message{
+				EphemeralMessage: &waE2E.FutureProofMessage{
+					Message: &waE2E.Message{
+						AudioMessage: &waE2E.AudioMessage{ViewOnce: &trueVal},
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "regular image",
+			msg: &waE2E.Message{
+				ImageMessage: &waE2E.ImageMessage{},
+			},
+			want: false,
+		},
+		{
+			name: "nil message",
+			msg:  nil,
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isViewOnceMessage(tc.msg); got != tc.want {
+				t.Errorf("isViewOnceMessage() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUndecryptableViewOnceMessage(t *testing.T) {
+	adapter := &Adapter{
+		contactsByJID: map[string]string{
+			"1234567890@s.whatsapp.net": "Alice",
+		},
+	}
+	var got []domain.Message
+	adapter.OnMessage(func(m domain.Message) {
+		got = append(got, m)
+	})
+
+	chatJID := types.NewJID("1234567890", types.DefaultUserServer)
+	ts := time.Now().Truncate(time.Second)
+
+	// 1. Unavailable view_once event -> emitted with IsViewOnce=true
+	adapter.handleEvent(&events.UndecryptableMessage{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:   chatJID,
+				Sender: chatJID,
+			},
+			ID:        "VO_UNAVAIL_1",
+			Timestamp: ts,
+			PushName:  "Alice",
+		},
+		IsUnavailable:   true,
+		UnavailableType: events.UnavailableTypeViewOnce,
+	})
+	if len(got) != 1 {
+		t.Fatalf("expected 1 message for unavailable view_once, got %d", len(got))
+	}
+	if !got[0].IsViewOnce || got[0].ID != "VO_UNAVAIL_1" {
+		t.Errorf("unexpected view-once message: %+v", got[0])
+	}
+	if got[0].Body == "" {
+		t.Errorf("expected informative body for unavailable view-once message")
+	}
+
+	// 2. Non-view-once unavailable event -> ignored
+	adapter.handleEvent(&events.UndecryptableMessage{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:   chatJID,
+				Sender: chatJID,
+			},
+			ID:        "OTHER_UNAVAIL",
+			Timestamp: ts,
+		},
+		IsUnavailable:   true,
+		UnavailableType: events.UnavailableTypeSenderDrop,
+	})
+	if len(got) != 1 {
+		t.Fatalf("expected non-view-once unavailable message to be ignored, got %d", len(got))
+	}
+
+	// 3. *events.Message with evt.IsViewOnce=true and empty inner payload -> emitted with IsViewOnce=true
+	dMsg, ok := adapter.extractDomainMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:   chatJID,
+				Sender: chatJID,
+			},
+			ID:        "VO_EMPTY_1",
+			Timestamp: ts,
+			PushName:  "Alice",
+		},
+		Message:    &waE2E.Message{},
+		IsViewOnce: true,
+	})
+	if !ok || !dMsg.IsViewOnce || dMsg.Body == "" {
+		t.Fatalf("expected view-once placeholder from empty evt.IsViewOnce message, got ok=%v msg=%+v", ok, dMsg)
+	}
+
+	// 4. History sync (extractWebMessage) with ViewOnceMessageV2 containing empty inner payload -> emitted with placeholder
+	msgID := "VO_HIST_1"
+	msgTs := uint64(ts.Unix())
+	webDomainMsg, webOK := adapter.extractWebMessage(chatJID.String(), &waWeb.WebMessageInfo{
+		Key: &waCommon.MessageKey{
+			ID: &msgID,
+		},
+		MessageTimestamp: &msgTs,
+		Message: &waE2E.Message{
+			ViewOnceMessageV2: &waE2E.FutureProofMessage{
+				Message: &waE2E.Message{},
+			},
+		},
+	})
+	if !webOK || !webDomainMsg.IsViewOnce || webDomainMsg.Body != "(open on phone to view)" {
+		t.Fatalf("expected history sync view-once placeholder, got ok=%v msg=%+v", webOK, webDomainMsg)
+	}
+
+	// 5. Unavailable view_once with @lid JID + SenderAlt fallback -> resolves to phone JID
+	lidJID := types.NewJID("9988776655", types.HiddenUserServer)
+	adapter.handleEvent(&events.UndecryptableMessage{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:      lidJID,
+				Sender:    lidJID,
+				SenderAlt: chatJID,
+			},
+			ID:        "VO_LID_1",
+			Timestamp: ts,
+		},
+		IsUnavailable:   true,
+		UnavailableType: events.UnavailableTypeViewOnce,
+	})
+	if len(got) != 2 || got[1].ChatID != chatJID.String() || !got[1].IsViewOnce {
+		t.Fatalf("expected @lid view-once to resolve via SenderAlt to %s, got %+v", chatJID.String(), got)
+	}
+
+	// 6. Stripped view-once ImageMessage without DirectPath/URL -> falls back to phone-only placeholder
+	trueVal := true
+	strippedMsg, strippedOK := adapter.extractDomainMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID},
+			ID:            "VO_STRIPPED_1",
+			Timestamp:     ts,
+		},
+		Message: &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{ViewOnce: &trueVal},
+		},
+		IsViewOnce: true,
+	})
+	if !strippedOK || !strippedMsg.IsViewOnce || strippedMsg.Type != domain.MessageTypeText || strippedMsg.Body != "(open on phone to view)" {
+		t.Fatalf("expected stripped view-once image to fall back cleanly, got ok=%v msg=%+v", strippedOK, strippedMsg)
 	}
 }

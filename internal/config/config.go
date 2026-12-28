@@ -55,11 +55,12 @@ func (p *PreviewConfig) UnmarshalYAML(value *yaml.Node) error {
 
 // NotificationConfig controls desktop notifications and sounds for incoming messages.
 type NotificationConfig struct {
-	Enabled       bool   `json:"enabled" yaml:"enabled"`
-	Banner        bool   `json:"banner" yaml:"banner"`
-	Sound         bool   `json:"sound" yaml:"sound"`
-	SoundPath     string `json:"sound_path" yaml:"sound_path"`
-	OnlyOnMention bool   `json:"only_on_mention" yaml:"only_on_mention"`
+	Enabled             bool   `json:"enabled" yaml:"enabled"`
+	Banner              bool   `json:"banner" yaml:"banner"`
+	Sound               bool   `json:"sound" yaml:"sound"`
+	SoundPath           string `json:"sound_path" yaml:"sound_path"`
+	OnlyOnMention       bool   `json:"only_on_mention" yaml:"only_on_mention"`
+	NotifyWhenUnfocused bool   `json:"notify_when_unfocused" yaml:"notify_when_unfocused"`
 }
 
 // HistoryConfig controls local message history caching and cyclic retention.
@@ -248,6 +249,9 @@ func (c *Config) GetNotificationConfig() NotificationConfig {
 	}
 	if !n.OnlyOnMention && c.Notification.OnlyOnMention {
 		n.OnlyOnMention = true
+	}
+	if !n.NotifyWhenUnfocused && c.Notification.NotifyWhenUnfocused {
+		n.NotifyWhenUnfocused = true
 	}
 	return n
 }
@@ -998,6 +1002,28 @@ func (c *Config) GetHidden() []string {
 		}
 	}
 	return list
+}
+
+// Clone returns a deep copy of Config's mutable slices and maps so background
+// goroutines can read configuration without racing against TUI mutations.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.Hidden = append([]string(nil), c.Hidden...)
+	cp.Pinned = append([]string(nil), c.Pinned...)
+	cp.Muted = append([]string(nil), c.Muted...)
+	cp.Hide = append([]string(nil), c.Hide...)
+	cp.Pin = append([]string(nil), c.Pin...)
+	cp.Mute = append([]string(nil), c.Mute...)
+	if c.Preview.Extensions != nil {
+		cp.Preview.Extensions = make(map[string]string, len(c.Preview.Extensions))
+		for k, v := range c.Preview.Extensions {
+			cp.Preview.Extensions[k] = v
+		}
+	}
+	return &cp
 }
 
 // IsHidden returns true if the chat matches any configured hide rule.

@@ -1358,3 +1358,55 @@ func TestExampleConfigCRLFAddRemove(t *testing.T) {
 		t.Errorf("expected muted chat after reload")
 	}
 }
+
+func TestNotifyWhenUnfocusedConfig(t *testing.T) {
+	emptyCfg := &Config{}
+	if emptyCfg.GetNotificationConfig().NotifyWhenUnfocused {
+		t.Errorf("expected notify_when_unfocused false by default")
+	}
+
+	tmpDir := t.TempDir()
+	cfgFile := filepath.Join(tmpDir, "watui.yaml")
+	yamlContent := `
+notifications:
+  enabled: true
+  sound: true
+  notify_when_unfocused: true
+`
+	if err := os.WriteFile(cfgFile, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfg, err := Load(cfgFile)
+	if err != nil {
+		t.Fatalf("load err: %v", err)
+	}
+	if !cfg.GetNotificationConfig().NotifyWhenUnfocused {
+		t.Errorf("expected notify_when_unfocused true when set under notifications")
+	}
+
+	// Singular alias: notification.notify_when_unfocused
+	aliasFile := filepath.Join(tmpDir, "alias.yaml")
+	aliasYAML := "notification:\n  notify_when_unfocused: true\n"
+	if err := os.WriteFile(aliasFile, []byte(aliasYAML), 0644); err != nil {
+		t.Fatalf("write alias err: %v", err)
+	}
+	aliasCfg, err := Load(aliasFile)
+	if err != nil {
+		t.Fatalf("load alias err: %v", err)
+	}
+	if !aliasCfg.GetNotificationConfig().NotifyWhenUnfocused {
+		t.Errorf("expected notify_when_unfocused true when set under notification alias")
+	}
+
+	// Clone() isolates mutable slices/maps
+	base := &Config{
+		Mute:    []string{"a@s.whatsapp.net"},
+		Preview: PreviewConfig{Extensions: map[string]string{"pdf": "zathura"}},
+	}
+	cloned := base.Clone()
+	base.Mute[0] = "mutated"
+	base.Preview.Extensions["pdf"] = "evince"
+	if cloned.Mute[0] != "a@s.whatsapp.net" || cloned.Preview.Extensions["pdf"] != "zathura" {
+		t.Errorf("Clone() shared mutable state: mute=%v ext=%v", cloned.Mute, cloned.Preview.Extensions)
+	}
+}
