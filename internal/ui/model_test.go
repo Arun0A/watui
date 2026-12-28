@@ -6858,6 +6858,47 @@ func TestChatHoverHintsWrapWithinContentWidth(t *testing.T) {
 			t.Errorf("line %d exceeds contentWidth (%d > %d): %q", i, w, cw, l)
 		}
 	}
+
+	// Plain text hover should omit media-only preview/open-with hints
+	model.activeMsgs[0].Type = domain.MessageTypeText
+	model.activeMsgs[0].Body = "plain text"
+	textHoverJoined := strings.Join(model.renderChatView(), "\n")
+	if strings.Contains(textHoverJoined, "[w] Open with") || strings.Contains(textHoverJoined, "[p] Preview") {
+		t.Errorf("expected media hover hints omitted for plain text, got:\n%s", textHoverJoined)
+	}
+}
+
+func TestUnreadListWrappedFooterFitsCanvasHeight(t *testing.T) {
+	model := NewModel(context.Background(), &mockAdapter{})
+	model.width = 48
+	model.height = 18
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("1000%d@s.whatsapp.net", i)
+		model.unreadChats[id] = &UnreadChat{
+			ChatID:       id,
+			Name:         fmt.Sprintf("Contact %d", i),
+			UnreadCount:  1,
+			LastReceived: time.Now(),
+			Messages:     []domain.Message{{ID: fmt.Sprintf("M%d", i), Body: "hi"}},
+		}
+	}
+	model.sortChatOrderLocked()
+	model.confirmDocAction = true
+
+	lines := model.renderUnreadListView()
+	if len(lines) > model.maxCanvasHeight() {
+		t.Fatalf("expected wrapped unread footer to fit within maxCanvasHeight (%d), got %d lines", model.maxCanvasHeight(), len(lines))
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "Choose location [S]?") {
+		t.Errorf("expected full wrapped confirmDocAction notice without clipping, got:\n%s", joined)
+	}
+	cw := model.contentWidth()
+	for i, l := range lines {
+		if w := lipgloss.Width(l); w > cw {
+			t.Errorf("line %d exceeds contentWidth (%d > %d): %q", i, w, cw, l)
+		}
+	}
 }
 
 func TestMediaOpenWithFromSavePromptAndHover(t *testing.T) {

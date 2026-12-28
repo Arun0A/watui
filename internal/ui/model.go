@@ -4851,9 +4851,13 @@ func (m *Model) maxCanvasHeight() int {
 }
 
 func (m *Model) maxVisibleChats() int {
+	return m.maxVisibleChatsWithFooter(1)
+}
+
+func (m *Model) maxVisibleChatsWithFooter(footerH int) int {
 	ch := m.maxCanvasHeight()
-	// Header (3) + Footer (1) = 4 lines. Each chat is 3 lines.
-	return max(1, (ch-4)/3)
+	// Header (3) + Footer (footerH). Each chat is 3 lines.
+	return max(1, (ch-3-max(1, footerH))/3)
 }
 
 func (m *Model) maxVisibleContacts() int {
@@ -4965,6 +4969,24 @@ func (m *Model) renderUnreadListView() []string {
 	divider := m.styles.Divider.Render(strings.Repeat("─", cw))
 	lines = append(lines, headerText, divider, "")
 
+	selectedHasMedia := false
+	if len(m.chatOrder) > 0 && m.cursor < len(m.chatOrder) {
+		if chat := m.unreadChats[m.chatOrder[m.cursor]]; chat != nil {
+			for _, msg := range chat.Messages {
+				if msg.IsMedia() {
+					selectedHasMedia = true
+					break
+				}
+			}
+		}
+	}
+
+	mediaHint := ""
+	if selectedHasMedia {
+		mediaHint = "[Alt+P] Preview Media"
+	}
+	footerLines := m.buildFooterLines(cw, mediaHint, false)
+
 	if len(m.chatOrder) == 0 {
 		if m.showArchived {
 			lines = append(lines, "  Archived Inbox Zero")
@@ -4986,7 +5008,7 @@ func (m *Model) renderUnreadListView() []string {
 			lines = append(lines, "")
 		}
 	} else {
-		maxChats := m.maxVisibleChats()
+		maxChats := m.maxVisibleChatsWithFooter(len(footerLines))
 		start := 0
 		if m.cursor >= maxChats {
 			start = m.cursor - maxChats + 1
@@ -5100,45 +5122,7 @@ func (m *Model) renderUnreadListView() []string {
 		}
 	}
 
-	statusNotice := ""
-	if m.promptGlobalMute {
-		statusNotice = m.styles.PromptText.Render(fmt.Sprintf("Mute %s globally: 1: 1 hour, 2: 8 hours, 3: Always (Esc to cancel)", m.globalMuteChatName))
-	} else if m.promptOpenWith {
-		statusNotice = m.styles.PromptText.Render("Open with: ") + m.openWithInput.View() + m.styles.PromptEsc.Render(" (Enter to open, Esc to cancel)")
-	} else if m.confirmDocAction {
-		statusNotice = m.styles.PromptText.Render("Document: Open [o], Open with [w], Save [s], or Choose location [S]? (Esc to cancel)")
-	} else if m.confirmSave {
-		statusNotice = m.styles.PromptText.Render("Save? [y/s: default, S: choose dir, w: open with, n: cancel]")
-	} else if m.previewStatus != "" {
-		statusNotice = m.styles.NoticeText.Render(m.previewStatus)
-	}
-
-	selectedHasMedia := false
-	if len(m.chatOrder) > 0 && m.cursor < len(m.chatOrder) {
-		if chat := m.unreadChats[m.chatOrder[m.cursor]]; chat != nil {
-			for _, msg := range chat.Messages {
-				if msg.IsMedia() {
-					selectedHasMedia = true
-					break
-				}
-			}
-		}
-	}
-
-	if selectedHasMedia && statusNotice != "" {
-		mediaHint := "[Alt+P] Preview Media"
-		if lipgloss.Width(mediaHint)+3+lipgloss.Width(statusNotice) <= cw {
-			lines = append(lines, m.styles.Help.Render(mediaHint)+" · "+statusNotice)
-		} else {
-			lines = append(lines, wrapStyledLine(statusNotice, cw)...)
-		}
-	} else if selectedHasMedia {
-		lines = append(lines, m.styles.Help.Render("[Alt+P] Preview Media"))
-	} else if statusNotice != "" {
-		lines = append(lines, wrapStyledLine(statusNotice, cw)...)
-	} else {
-		lines = append(lines, "")
-	}
+	lines = append(lines, footerLines...)
 	return lines
 }
 
@@ -5548,8 +5532,10 @@ func (m *Model) renderChatView() []string {
 	if m.selectedMsgIdx >= 0 {
 		if len(m.multiSelectedMsgs) > 0 {
 			dynamicHelp = fmt.Sprintf("[%d selected] [Space] Toggle · [y] Copy · [d/D] Delete · [s] Save · [Esc] Clear", len(m.multiSelectedMsgs))
-		} else {
+		} else if m.selectedMsgIdx < len(m.activeMsgs) && m.activeMsgs[m.selectedMsgIdx].IsMedia() {
 			dynamicHelp = "[j/k] Msg · [i] Info · [Space] Select · [p] Preview · [w] Open with · [r] Reply · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input"
+		} else {
+			dynamicHelp = "[j/k] Msg · [i] Info · [Space] Select · [r] Reply · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input"
 		}
 	} else if m.editTargetMsg != nil {
 		dynamicHelp = "[Enter] Save Edit · [Esc] Cancel Edit"
@@ -5563,42 +5549,6 @@ func (m *Model) renderChatView() []string {
 		dynamicHelp = mediaHelp
 	}
 
-	newMsgNotice := ""
-	if m.selectedMsgIdx >= 0 && m.navNewMsgCount > 0 && m.chatScrollOffset > 0 {
-		if m.navNewMsgCount == 1 {
-			newMsgNotice = "1 new message"
-		} else {
-			newMsgNotice = fmt.Sprintf("%d new messages", m.navNewMsgCount)
-		}
-	}
-
-	statusNotice := ""
-	if m.promptOpenWith {
-		statusNotice = m.styles.PromptText.Render("Open with: ") + m.openWithInput.View() + m.styles.PromptEsc.Render(" (Enter to open, Esc to cancel)")
-	} else if m.confirmDocAction {
-		statusNotice = m.styles.PromptText.Render("Document: Open [o], Open with [w], Save [s], or Choose location [S]? (Esc to cancel)")
-	} else if m.confirmSave {
-		statusNotice = m.styles.PromptText.Render("Save? [y/s: default, S: choose dir, w: open with, n: cancel]")
-	} else if m.confirmDelete {
-		promptText := "Delete message for you? (y/N)"
-		if len(m.pendingDeleteMultiMsgs) > 0 {
-			promptText = fmt.Sprintf("Delete %d messages for you? (y/N)", len(m.pendingDeleteMultiMsgs))
-			if m.pendingDeleteForEveryone {
-				promptText = fmt.Sprintf("Delete %d messages for everyone? (y/N)", len(m.pendingDeleteMultiMsgs))
-			}
-		} else if m.pendingDeleteForEveryone {
-			promptText = "Delete message for everyone? (y/N)"
-		}
-		statusNotice = m.styles.ErrorText.Render(promptText)
-	} else if m.previewStatus != "" {
-		statusNotice = m.styles.NoticeText.Render(m.previewStatus)
-		if newMsgNotice != "" {
-			statusNotice += m.styles.Help.Render(" · ") + m.styles.PromptText.Render(newMsgNotice)
-		}
-	} else if newMsgNotice != "" {
-		statusNotice = m.styles.PromptText.Render(newMsgNotice)
-	}
-
 	m.input.SetWidth(max(20, cw-6))
 	inputLines := strings.Split(m.input.View(), "\n")
 
@@ -5610,22 +5560,7 @@ func (m *Model) renderChatView() []string {
 		} else if help == "" && scrollExtra != "" {
 			help = strings.TrimPrefix(scrollExtra, " · ")
 		}
-		if help != "" && statusNotice != "" {
-			if lipgloss.Width(help)+3+lipgloss.Width(statusNotice) <= cw {
-				return []string{m.styles.Help.Render(help) + " · " + statusNotice}
-			}
-			return wrapStyledLine(statusNotice, cw)
-		} else if help != "" {
-			wrapped := wrapHelpParts(help, cw)
-			out := make([]string, len(wrapped))
-			for i, wl := range wrapped {
-				out[i] = m.styles.Help.Render(wl)
-			}
-			return out
-		} else if statusNotice != "" {
-			return wrapStyledLine(statusNotice, cw)
-		}
-		return []string{""}
+		return m.buildFooterLines(cw, help, true)
 	}
 
 	// Pass 1: estimate with current scroll state so availH accounts for wrapped footer lines.
@@ -6175,11 +6110,115 @@ func wrapHelpParts(raw string, maxWidth int) []string {
 	return lines
 }
 
-func wrapStyledLine(s string, maxWidth int) []string {
-	if maxWidth <= 0 || lipgloss.Width(s) <= maxWidth {
-		return []string{s}
+func renderWrappedStyledText(style lipgloss.Style, raw string, maxWidth int) []string {
+	if maxWidth <= 0 || lipgloss.Width(raw) <= maxWidth {
+		return []string{style.Render(raw)}
 	}
-	return strings.Split(lipgloss.NewStyle().Width(maxWidth).Render(s), "\n")
+	wrapped := strings.Split(lipgloss.NewStyle().Width(maxWidth).Render(raw), "\n")
+	out := make([]string, 0, len(wrapped))
+	for _, line := range wrapped {
+		trimmed := strings.TrimRight(line, " ")
+		if trimmed == "" && len(out) > 0 {
+			continue
+		}
+		out = append(out, style.Render(trimmed))
+	}
+	if len(out) == 0 {
+		return []string{style.Render("")}
+	}
+	return out
+}
+
+func (m *Model) buildFooterLines(cw int, help string, includeNewMsg bool) []string {
+	newMsgNotice := ""
+	if includeNewMsg && m.selectedMsgIdx >= 0 && m.navNewMsgCount > 0 && m.chatScrollOffset > 0 {
+		if m.navNewMsgCount == 1 {
+			newMsgNotice = "1 new message"
+		} else {
+			newMsgNotice = fmt.Sprintf("%d new messages", m.navNewMsgCount)
+		}
+	}
+
+	var noticeLines []string
+	var singleNotice string
+	hasNotice := true
+
+	switch {
+	case m.promptGlobalMute:
+		raw := fmt.Sprintf("Mute %s globally: 1: 1 hour, 2: 8 hours, 3: Always (Esc to cancel)", m.globalMuteChatName)
+		singleNotice = m.styles.PromptText.Render(raw)
+		noticeLines = renderWrappedStyledText(m.styles.PromptText, raw, cw)
+	case m.promptOpenWith:
+		prefix := "Open with: "
+		suffix := " (Enter to open, Esc to cancel)"
+		if cw > 0 && len(prefix)+len(suffix)+8 > cw {
+			suffix = " (Enter/Esc)"
+			if len(prefix)+len(suffix)+4 > cw {
+				suffix = ""
+			}
+		}
+		if cw > 0 {
+			m.openWithInput.Width = max(4, cw-len(prefix)-len(suffix)-2)
+		}
+		singleNotice = m.styles.PromptText.Render(prefix) + m.openWithInput.View() + m.styles.PromptEsc.Render(suffix)
+		noticeLines = []string{singleNotice}
+	case m.confirmDocAction:
+		raw := "Document: Open [o], Open with [w], Save [s], or Choose location [S]? (Esc to cancel)"
+		singleNotice = m.styles.PromptText.Render(raw)
+		noticeLines = renderWrappedStyledText(m.styles.PromptText, raw, cw)
+	case m.confirmSave:
+		raw := "Save? [y/s: default, S: choose dir, w: open with, n: cancel]"
+		singleNotice = m.styles.PromptText.Render(raw)
+		noticeLines = renderWrappedStyledText(m.styles.PromptText, raw, cw)
+	case includeNewMsg && m.confirmDelete:
+		promptText := "Delete message for you? (y/N)"
+		if len(m.pendingDeleteMultiMsgs) > 0 {
+			promptText = fmt.Sprintf("Delete %d messages for you? (y/N)", len(m.pendingDeleteMultiMsgs))
+			if m.pendingDeleteForEveryone {
+				promptText = fmt.Sprintf("Delete %d messages for everyone? (y/N)", len(m.pendingDeleteMultiMsgs))
+			}
+		} else if m.pendingDeleteForEveryone {
+			promptText = "Delete message for everyone? (y/N)"
+		}
+		singleNotice = m.styles.ErrorText.Render(promptText)
+		noticeLines = renderWrappedStyledText(m.styles.ErrorText, promptText, cw)
+	case m.previewStatus != "":
+		singleNotice = m.styles.NoticeText.Render(m.previewStatus)
+		if newMsgNotice != "" {
+			combined := m.previewStatus + " · " + newMsgNotice
+			if cw <= 0 || lipgloss.Width(combined) <= cw {
+				singleNotice += m.styles.Help.Render(" · ") + m.styles.PromptText.Render(newMsgNotice)
+				noticeLines = []string{singleNotice}
+			} else {
+				noticeLines = append(renderWrappedStyledText(m.styles.NoticeText, m.previewStatus, cw),
+					renderWrappedStyledText(m.styles.PromptText, newMsgNotice, cw)...)
+			}
+		} else {
+			noticeLines = renderWrappedStyledText(m.styles.NoticeText, m.previewStatus, cw)
+		}
+	case newMsgNotice != "":
+		singleNotice = m.styles.PromptText.Render(newMsgNotice)
+		noticeLines = renderWrappedStyledText(m.styles.PromptText, newMsgNotice, cw)
+	default:
+		hasNotice = false
+	}
+
+	if help != "" && hasNotice {
+		if len(noticeLines) == 1 && (cw <= 0 || lipgloss.Width(help)+3+lipgloss.Width(singleNotice) <= cw) {
+			return []string{m.styles.Help.Render(help) + " · " + singleNotice}
+		}
+		return noticeLines
+	} else if help != "" {
+		wrapped := wrapHelpParts(help, cw)
+		out := make([]string, len(wrapped))
+		for i, wl := range wrapped {
+			out[i] = m.styles.Help.Render(wl)
+		}
+		return out
+	} else if hasNotice {
+		return noticeLines
+	}
+	return []string{""}
 }
 
 func (m *Model) previewMediaCmd(msg domain.Message) tea.Cmd {
