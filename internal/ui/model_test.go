@@ -6963,6 +6963,19 @@ func TestMediaOpenWithFromSavePromptAndHover(t *testing.T) {
 	if hoverOpenCmd == nil {
 		t.Fatalf("expected non-nil command when submitting open-with for hovered image")
 	}
+	if model.previewStatus != "Downloading image..." {
+		t.Errorf("expected previewStatus 'Downloading image...', got %q", model.previewStatus)
+	}
+
+	// 3. confirmDocAction -> 'w' must clear any stale pendingOpenWithPath
+	model.pendingOpenWithPath = "/tmp/stale.jpg"
+	model.confirmDocAction = true
+	docMsgRef := domain.Message{ID: "DOC_1", Type: domain.MessageTypeDocument}
+	model.pendingDocMsg = &docMsgRef
+	model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}})
+	if model.pendingOpenWithPath != "" {
+		t.Errorf("expected pendingOpenWithPath cleared in confirmDocAction 'w', got %q", model.pendingOpenWithPath)
+	}
 }
 
 func TestIsTerminalViewerCrossPlatform(t *testing.T) {

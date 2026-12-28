@@ -1126,7 +1126,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case mediaPreviewErrMsg:
 		m.confirmSave = false
 		m.confirmDocAction = false
+		m.promptOpenWith = false
 		m.pendingDocMsg = nil
+		m.pendingOpenWithPath = ""
 		m.previewStatus = fmt.Sprintf("Error: %v", msg.Err)
 
 	case mediaPreviewSuccessMsg:
@@ -1482,6 +1484,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			case "w", "W":
 				m.confirmDocAction = false
+				m.pendingOpenWithPath = ""
 				m.promptOpenWith = true
 				m.openWithInput.SetValue("")
 				m.openWithInput.Focus()
@@ -3891,6 +3894,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 		m.confirmDocAction = false
 		m.promptOpenWith = false
 		m.pendingDocMsg = nil
+		m.pendingOpenWithPath = ""
 		m.multiSelectedMsgs = make(map[string]struct{})
 		m.pendingDeleteMultiMsgs = nil
 		m.mu.Lock()
@@ -6317,10 +6321,11 @@ func (m *Model) scrollToMessage(msgIdx int) {
 }
 
 func (m *Model) downloadAndOpenDocCmd(msg domain.Message, customCmd ...string) tea.Cmd {
-	m.previewStatus = "Downloading document..."
+	m.previewStatus = fmt.Sprintf("Downloading %s...", msg.Type)
 	m.confirmSave = false
 	m.confirmDocAction = false
 	m.promptOpenWith = false
+	m.pendingOpenWithPath = ""
 	return func() tea.Msg {
 		filePath, err := m.adapter.DownloadMedia(m.ctx, msg)
 		if err != nil {
