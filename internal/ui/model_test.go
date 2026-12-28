@@ -6671,22 +6671,62 @@ func TestUnfocusedNotificationFocusEvents(t *testing.T) {
 	}
 	model := NewModel(context.Background(), &mockAdapter{}, cfg)
 
-	// Default focused -> should NOT notify
+	// 1. In ViewUnreadList while terminal IS focused -> SHOULD notify (not viewing that chat)
+	model.handleIncomingMessage(domain.Message{
+		ID:         "F0",
+		ChatID:     "alice@s.whatsapp.net",
+		Sender:     "alice@s.whatsapp.net",
+		SenderName: "Alice",
+		Body:       "in unread list while focused",
+		Timestamp:  time.Now(),
+	})
+	select {
+	case m := <-notifiedCh:
+		if m.ID != "F0" {
+			t.Fatalf("expected notification for F0 in unread list, got %q", m.ID)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected notification when on unread list even if terminal is focused")
+	}
+
+	// Open Alice's chat in ViewChat
+	model.view = ViewChat
+	model.activeChatID = "alice@s.whatsapp.net"
+
+	// 2. Focused on Alice's chat -> message from Bob (another chat) SHOULD notify
+	model.handleIncomingMessage(domain.Message{
+		ID:         "F_OTHER",
+		ChatID:     "bob@s.whatsapp.net",
+		Sender:     "bob@s.whatsapp.net",
+		SenderName: "Bob",
+		Body:       "message from another chat",
+		Timestamp:  time.Now(),
+	})
+	select {
+	case m := <-notifiedCh:
+		if m.ID != "F_OTHER" {
+			t.Fatalf("expected notification for F_OTHER, got %q", m.ID)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected notification for another chat while viewing Alice's chat")
+	}
+
+	// 3. Focused on Alice's chat -> message from Alice should NOT notify
 	model.handleIncomingMessage(domain.Message{
 		ID:         "F1",
 		ChatID:     "alice@s.whatsapp.net",
 		Sender:     "alice@s.whatsapp.net",
 		SenderName: "Alice",
-		Body:       "while focused",
+		Body:       "while focused on active chat",
 		Timestamp:  time.Now(),
 	})
 	select {
 	case m := <-notifiedCh:
-		t.Fatalf("did not expect notification while terminal is focused, got %+v", m)
+		t.Fatalf("did not expect notification while focused on Alice's active chat, got %+v", m)
 	case <-time.After(40 * time.Millisecond):
 	}
 
-	// Blur terminal -> SHOULD notify on new incoming message
+	// 4. Blur terminal while viewing Alice's chat -> SHOULD notify
 	model.Update(tea.BlurMsg{})
 	if model.terminalFocused {
 		t.Fatalf("expected terminalFocused=false after BlurMsg")
@@ -6708,7 +6748,7 @@ func TestUnfocusedNotificationFocusEvents(t *testing.T) {
 		t.Fatalf("expected notification while terminal is blurred")
 	}
 
-	// Focus terminal again -> should NOT notify
+	// 5. Focus terminal again on Alice's chat -> should NOT notify
 	model.Update(tea.FocusMsg{})
 	if !model.terminalFocused {
 		t.Fatalf("expected terminalFocused=true after FocusMsg")
@@ -6723,12 +6763,11 @@ func TestUnfocusedNotificationFocusEvents(t *testing.T) {
 	})
 	select {
 	case m := <-notifiedCh:
-		t.Fatalf("did not expect notification after FocusMsg, got %+v", m)
+		t.Fatalf("did not expect notification after FocusMsg on active chat, got %+v", m)
 	case <-time.After(40 * time.Millisecond):
 	}
 
-	// Verify Windows OS focus fallback path: even when Bubble Tea leaves terminalFocused=true,
-	// osTerminalFocusedFunc returning (false, true) triggers notification.
+	// 6. Windows OS focus fallback path on active chat
 	osTerminalFocusedFunc = func() (bool, bool) { return false, true }
 	model.handleIncomingMessage(domain.Message{
 		ID:         "F4",

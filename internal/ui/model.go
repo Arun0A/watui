@@ -2353,7 +2353,7 @@ func (m *Model) handleIncomingMessage(msg domain.Message) {
 		}
 		if !foundInActive {
 			m.appendIncomingChatMessage(msg)
-			m.maybeNotifyUnfocused(msg, isArchived)
+			m.maybeNotifyUnfocused(msg, isArchived, true)
 		}
 		if msg.ID != "" && !msg.IsFromMe {
 			if m.shouldMarkReadNowLocked() {
@@ -2430,7 +2430,7 @@ func (m *Model) handleIncomingMessage(msg domain.Message) {
 			LastReceived: msg.Timestamp,
 		}
 		m.unreadChats[msg.ChatID] = chat
-		m.maybeNotifyUnfocused(msg, isArchived)
+		m.maybeNotifyUnfocused(msg, isArchived, false)
 	} else {
 		alreadyPresent := false
 		for i, existing := range chat.Messages {
@@ -2450,7 +2450,7 @@ func (m *Model) handleIncomingMessage(msg domain.Message) {
 		if !alreadyPresent {
 			if !msg.IsRevoke {
 				chat.UnreadCount++
-				m.maybeNotifyUnfocused(msg, isArchived)
+				m.maybeNotifyUnfocused(msg, isArchived, false)
 			}
 			if msg.MentionsMe() {
 				chat.HasMention = true
@@ -6053,7 +6053,7 @@ func (m *Model) flushPendingReadReceipts(chatID string) {
 	}()
 }
 
-func (m *Model) maybeNotifyUnfocused(msg domain.Message, isArchived bool) {
+func (m *Model) maybeNotifyUnfocused(msg domain.Message, isArchived bool, isViewingActiveChat bool) {
 	if m.cfg == nil {
 		return
 	}
@@ -6069,10 +6069,14 @@ func (m *Model) maybeNotifyUnfocused(msg domain.Message, isArchived bool) {
 	if isArchived && !msg.MentionsMe() {
 		return
 	}
-	decFocused := m.terminalFocused
 	cfgSnap := m.cfg.Clone()
-	osCheck := osTerminalFocusedFunc
 	notifyFn := notifyUnfocusedFunc
+	if !isViewingActiveChat {
+		go notifyFn(cfgSnap, msg)
+		return
+	}
+	decFocused := m.terminalFocused
+	osCheck := osTerminalFocusedFunc
 	go func() {
 		focused := decFocused
 		if focused && osCheck != nil {
