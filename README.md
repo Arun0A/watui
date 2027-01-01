@@ -306,6 +306,10 @@ notifications:
 #   "icon" (default) - Native Unicode emoji glyphs
 #   "text"           - Unicode CLDR short name (e.g. :thumbs up:, :grinning face:), ideal for Linux TTY/consoles
 # display_emoji: icon
+
+# 14. Keyboard Shortcut Hints (Optional)
+# Set to false to hide all keybind hints across the UI (true by default)
+# show_hints: true
 ```
 
 ### Theme Customization (`theme.yaml`)

@@ -7269,3 +7269,94 @@ func TestHistoryLoadPreservesHoveredMessage(t *testing.T) {
 		t.Errorf("expected previewStatus to show updated count 'Message 7/15', got %q", cur.previewStatus)
 	}
 }
+
+func TestShowHintsToggle(t *testing.T) {
+	hintsOff := false
+	hintsOn := true
+
+	setupModel := func(cfg *config.Config) *Model {
+		m := NewModel(context.Background(), &mockAdapter{}, cfg)
+		m.width = 100
+		m.height = 24
+		m.activeChatID = "111@s.whatsapp.net"
+		m.activeName = "Alice"
+		m.activeMsgs = []domain.Message{
+			{ID: "M1", ChatID: "111@s.whatsapp.net", Sender: "111@s.whatsapp.net", SenderName: "Alice", IsFromMe: false, Type: domain.MessageTypeImage, Body: "[Image]", Timestamp: time.Now()},
+		}
+		return m
+	}
+
+	// 1. Hints enabled by default (nil ShowHints & explicit true)
+	for _, cfg := range []*config.Config{nil, {ShowHints: &hintsOn}} {
+		m := setupModel(cfg)
+		m.view = ViewUnreadList
+		inbox := strings.Join(m.renderUnreadListView(), "\n")
+		if !strings.Contains(inbox, "Press [n] to compose") {
+			t.Errorf("expected inbox compose hint when hints enabled, got:\n%s", inbox)
+		}
+
+		m.view = ViewChat
+		m.selectedMsgIdx = 0
+		m.replyToMsg = &m.activeMsgs[0]
+		chatView := strings.Join(m.renderChatView(), "\n")
+		for _, want := range []string{"[Esc] Back", "(Esc to cancel)", "[j/k] Msg", "[r] Reply"} {
+			if !strings.Contains(chatView, want) {
+				t.Errorf("expected hint %q when hints enabled, got:\n%s", want, chatView)
+			}
+		}
+
+		emojiView := strings.Join(m.renderEmojiPickerView(), "\n")
+		if !strings.Contains(emojiView, "Esc to cancel") {
+			t.Errorf("expected emoji picker hint when hints enabled, got:\n%s", emojiView)
+		}
+	}
+
+	// 2. Hints disabled (show_hints: false) hides all hints while preserving functional bars/prompts
+	mOff := setupModel(&config.Config{ShowHints: &hintsOff})
+
+	mOff.view = ViewUnreadList
+	inboxOff := strings.Join(mOff.renderUnreadListView(), "\n")
+	for _, forbidden := range []string{"Press [n]", "Press [a]", "[Alt+P]", "[a/Esc]"} {
+		if strings.Contains(inboxOff, forbidden) {
+			t.Errorf("expected hint %q hidden in inbox when show_hints=false, got:\n%s", forbidden, inboxOff)
+		}
+	}
+
+	// Chat view: compose + reply + edit + hover + scroll
+	mOff.view = ViewChat
+	mOff.replyToMsg = &mOff.activeMsgs[0]
+	mOff.selectedMsgIdx = 0
+	mOff.chatScrollOffset = 2
+	chatOff := strings.Join(mOff.renderChatView(), "\n")
+	for _, forbidden := range []string{"[Esc] Back", "(Esc to cancel)", "[j/k] Msg", "[r] Reply", "[PgUp/PgDn]", "[Alt+P]"} {
+		if strings.Contains(chatOff, forbidden) {
+			t.Errorf("expected hint %q hidden in chat view when show_hints=false, got:\n%s", forbidden, chatOff)
+		}
+	}
+	if !strings.Contains(chatOff, "Replying to") {
+		t.Errorf("expected functional reply bar preserved when show_hints=false, got:\n%s", chatOff)
+	}
+
+	// Edit bar preserves "Editing:" without "(Enter to save, Esc to cancel)"
+	mOff.replyToMsg = nil
+	mOff.editTargetMsg = &mOff.activeMsgs[0]
+	editOff := strings.Join(mOff.renderChatView(), "\n")
+	if strings.Contains(editOff, "Enter to save") || !strings.Contains(editOff, "Editing:") {
+		t.Errorf("expected Editing bar without hint when show_hints=false, got:\n%s", editOff)
+	}
+
+	// Confirm delete prompt still renders (functional modal prompt, not passive hint)
+	mOff.editTargetMsg = nil
+	mOff.confirmDelete = true
+	mOff.pendingDeleteMsg = &mOff.activeMsgs[0]
+	delOff := strings.Join(mOff.renderChatView(), "\n")
+	if !strings.Contains(delOff, "Delete message for you? (y/N)") {
+		t.Errorf("expected interactive delete confirmation preserved when show_hints=false, got:\n%s", delOff)
+	}
+
+	// Emoji picker hides shortcut subtitle
+	emojiOff := strings.Join(mOff.renderEmojiPickerView(), "\n")
+	if strings.Contains(emojiOff, "Esc to cancel") || strings.Contains(emojiOff, "Ctrl+N/P") {
+		t.Errorf("expected emoji picker hints hidden when show_hints=false, got:\n%s", emojiOff)
+	}
+}
