@@ -7095,7 +7095,7 @@ func TestHistoryLoadPreservesHoveredMessage(t *testing.T) {
 	model.view = ViewChat
 	model.activeChatID = chatID
 	model.activeMsgs = append([]domain.Message(nil), adapter.historyMessages[chatID][5:]...) // H6..H15 (10 msgs)
-	model.selectedMsgIdx = 1                                                                   // H7 (2/10)
+	model.selectedMsgIdx = 1                                                                 // H7 (2/10)
 	model.syncSelectedMediaIdx()
 
 	// Ctrl+U prepends H1..H5 (5 older msgs)

@@ -943,15 +943,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case clearOtherChatNotifMsg:
 		m.mu.Lock()
-		changed := false
+		reschedule := false
 		if m.otherChatNotifSeq == msg.seq {
-			changed = m.pruneExpiredOtherChatNotifsLocked(time.Now())
-			if changed {
-				m.otherChatNotifSeq++
-			}
+			m.pruneExpiredOtherChatNotifsLocked(time.Now())
+			m.otherChatNotifSeq++
+			reschedule = len(m.otherChatNotifs) > 0
 		}
 		m.mu.Unlock()
-		if changed {
+		if reschedule {
 			if tickCmd := m.scheduleOtherChatNotifTick(); tickCmd != nil {
 				cmds = append(cmds, tickCmd)
 			}
