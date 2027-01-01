@@ -277,7 +277,13 @@ func (s *Server) executeRequest(req RPCRequest) RPCResponse {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			resp.Error = err.Error()
 		} else {
-			msg, err := s.adapter.SendTextMessage(reqCtx, p.ChatID, p.Text, p.QuotedID, p.QuotedBody, p.QuotedSender)
+			var msg domain.Message
+			var err error
+			if p.QuotedRemoteJID != "" {
+				msg, err = s.adapter.SendTextMessage(reqCtx, p.ChatID, p.Text, p.QuotedID, p.QuotedBody, p.QuotedSender, p.QuotedRemoteJID)
+			} else {
+				msg, err = s.adapter.SendTextMessage(reqCtx, p.ChatID, p.Text, p.QuotedID, p.QuotedBody, p.QuotedSender)
+			}
 			if err != nil {
 				resp.Error = err.Error()
 			} else {
@@ -292,7 +298,9 @@ func (s *Server) executeRequest(req RPCRequest) RPCResponse {
 		} else {
 			var msg domain.Message
 			var err error
-			if p.QuotedID != "" || p.QuotedBody != "" || p.QuotedSender != "" {
+			if p.QuotedRemoteJID != "" {
+				msg, err = s.adapter.SendFileMessage(reqCtx, p.ChatID, p.FilePath, p.Caption, p.QuotedID, p.QuotedBody, p.QuotedSender, p.QuotedRemoteJID)
+			} else if p.QuotedID != "" || p.QuotedBody != "" || p.QuotedSender != "" {
 				msg, err = s.adapter.SendFileMessage(reqCtx, p.ChatID, p.FilePath, p.Caption, p.QuotedID, p.QuotedBody, p.QuotedSender)
 			} else {
 				msg, err = s.adapter.SendFileMessage(reqCtx, p.ChatID, p.FilePath, p.Caption)

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	atotto_clipboard "github.com/atotto/clipboard"
+	osc52 "github.com/aymanbagabas/go-osc52/v2"
 	"golang.design/x/clipboard"
 )
 
@@ -180,6 +181,67 @@ func ClearClipboardCache() error {
 	}
 
 	return nil
+}
+
+func runDetachedClipboardCmd(binPath string, args []string, stdinText string) error {
+	cmd := exec.Command(binPath, args...)
+	detachClipboardCmd(cmd)
+	cmd.Stdin = strings.NewReader(stdinText)
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	return cmd.Run()
+}
+
+// WriteClipboard writes text to the system clipboard so it persists after watui exits.
+func WriteClipboard(text string) error {
+	_, _ = fmt.Fprint(os.Stderr, osc52.New(text))
+
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		if err := atotto_clipboard.WriteAll(text); err == nil {
+			return nil
+		} else if initErr := initClipboard(); initErr == nil {
+			clipboard.Write(context.Background(), clipboard.FmtText, []byte(text))
+			return nil
+		} else {
+			return err
+		}
+	}
+
+	// On Wayland and X11, clipboard owners must survive watui and terminal closure,
+	// so launch wl-copy/xclip/xsel detached in their own session (Setsid: true).
+	if os.Getenv("WAYLAND_DISPLAY") != "" {
+		if p, err := exec.LookPath("wl-copy"); err == nil {
+			if text == "" {
+				if runDetachedClipboardCmd(p, []string{"--clear"}, "") == nil {
+					return nil
+				}
+			} else if runDetachedClipboardCmd(p, nil, text) == nil {
+				return nil
+			}
+		}
+	}
+
+	if os.Getenv("DISPLAY") != "" {
+		if p, err := exec.LookPath("xclip"); err == nil {
+			if runDetachedClipboardCmd(p, []string{"-in", "-selection", "clipboard"}, text) == nil {
+				return nil
+			}
+		}
+		if p, err := exec.LookPath("xsel"); err == nil {
+			if runDetachedClipboardCmd(p, []string{"--input", "--clipboard"}, text) == nil {
+				return nil
+			}
+		}
+	}
+
+	if err := atotto_clipboard.WriteAll(text); err == nil {
+		return nil
+	} else if initErr := initClipboard(); initErr == nil {
+		clipboard.Write(context.Background(), clipboard.FmtText, []byte(text))
+		return nil
+	} else {
+		return err
+	}
 }
 
 // ClearSystemClipboard clears the system clipboard across Linux (X11 & Wayland), macOS, and Windows.

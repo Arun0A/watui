@@ -440,13 +440,16 @@ func (r *RemoteAdapter) SendTextMessage(ctx context.Context, chatID string, text
 	if len(quotedMsg) > 2 {
 		params.QuotedSender = quotedMsg[2]
 	}
+	if len(quotedMsg) > 3 {
+		params.QuotedRemoteJID = quotedMsg[3]
+	}
 	var msg domain.Message
 	err := r.call(ctx, "send_text", params, &msg)
 	return msg, err
 }
 
 func (r *RemoteAdapter) SendFileMessage(ctx context.Context, chatID string, filePath string, caption string, quotedMsg ...string) (domain.Message, error) {
-	var quotedID, quotedBody, quotedSender string
+	var quotedID, quotedBody, quotedSender, quotedRemoteJID string
 	if len(quotedMsg) > 0 {
 		quotedID = quotedMsg[0]
 	}
@@ -456,14 +459,18 @@ func (r *RemoteAdapter) SendFileMessage(ctx context.Context, chatID string, file
 	if len(quotedMsg) > 2 {
 		quotedSender = quotedMsg[2]
 	}
+	if len(quotedMsg) > 3 {
+		quotedRemoteJID = quotedMsg[3]
+	}
 	var msg domain.Message
 	err := r.call(ctx, "send_file", SendFileParams{
-		ChatID:       chatID,
-		FilePath:     filePath,
-		Caption:      caption,
-		QuotedID:     quotedID,
-		QuotedBody:   quotedBody,
-		QuotedSender: quotedSender,
+		ChatID:          chatID,
+		FilePath:        filePath,
+		Caption:         caption,
+		QuotedID:        quotedID,
+		QuotedBody:      quotedBody,
+		QuotedSender:    quotedSender,
+		QuotedRemoteJID: quotedRemoteJID,
 	}, &msg)
 	return msg, err
 }

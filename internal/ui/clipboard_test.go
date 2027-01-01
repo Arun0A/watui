@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -201,5 +202,34 @@ func TestNormalizeLineEndings(t *testing.T) {
 				t.Errorf("normalizeLineEndings(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestWriteClipboardUnixToolDispatch(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return
+	}
+
+	tmpDir := t.TempDir()
+	outFile := filepath.Join(tmpDir, "copied.txt")
+	xclipStub := filepath.Join(tmpDir, "xclip")
+	script := "#!/bin/sh\ncat > \"" + outFile + "\"\n"
+	if err := os.WriteFile(xclipStub, []byte(script), 0755); err != nil {
+		t.Fatalf("write xclip stub failed: %v", err)
+	}
+
+	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("DISPLAY", ":0")
+	t.Setenv("WAYLAND_DISPLAY", "")
+
+	if err := WriteClipboard("persistent text 123"); err != nil {
+		t.Fatalf("WriteClipboard failed: %v", err)
+	}
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read stub output failed: %v", err)
+	}
+	if string(got) != "persistent text 123" {
+		t.Errorf("expected stub to receive %q, got %q", "persistent text 123", string(got))
 	}
 }

@@ -162,6 +162,7 @@ Note: Give it some time to sync, it might seem a bit laggy in the first startup 
 | <kbd>J</kbd> / <kbd>K</kbd> *(while hovering)* | Jump to next / previous media message |
 | <kbd>Alt</kbd> + <kbd>m</kbd> | Jump to media messages from message box |
 | <kbd>r</kbd> *(while hovering)* | Reply to selected message (focuses message box) |
+| <kbd>Alt</kbd> + <kbd>r</kbd> *(while hovering)* | Reply privately to a group message sender in DM (focuses message box) |
 | <kbd>Shift</kbd> + <kbd>r</kbd> *(while hovering)* | React to selected message with emoji (or remove reaction) |
 | <kbd>e</kbd> *(while hovering)* | Edit hovered sent message in message box |
 | <kbd>i</kbd> *(while hovering)* | View message info (read receipts & delivery details for sent messages) |
