@@ -298,6 +298,8 @@ func TestChatHistoryStorageAndCyclicPruning(t *testing.T) {
 		quoted_id TEXT,
 		quoted_text TEXT,
 		quoted_sender TEXT,
+		quoted_chat_id TEXT,
+		quoted_chat_name TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
 		is_view_once BOOLEAN,
@@ -402,6 +404,8 @@ func TestMediaCachePersistence(t *testing.T) {
 		quoted_id TEXT,
 		quoted_text TEXT,
 		quoted_sender TEXT,
+		quoted_chat_id TEXT,
+		quoted_chat_name TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
 		is_view_once BOOLEAN,
@@ -515,6 +519,8 @@ func TestUnreadReplyRetention(t *testing.T) {
 		quoted_id TEXT,
 		quoted_text TEXT,
 		quoted_sender TEXT,
+		quoted_chat_id TEXT,
+		quoted_chat_name TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
 		is_view_once BOOLEAN,
@@ -534,6 +540,8 @@ func TestUnreadReplyRetention(t *testing.T) {
 		quoted_id TEXT,
 		quoted_text TEXT,
 		quoted_sender TEXT,
+		quoted_chat_id TEXT,
+		quoted_chat_name TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
 		is_view_once BOOLEAN,
@@ -730,6 +738,8 @@ func TestReactMessageHistoryPersistence(t *testing.T) {
 		quoted_id TEXT,
 		quoted_text TEXT,
 		quoted_sender TEXT,
+		quoted_chat_id TEXT,
+		quoted_chat_name TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
 		is_view_once BOOLEAN,
@@ -986,6 +996,8 @@ func TestRevokeMessagePersistenceAndNotification(t *testing.T) {
 		quoted_id TEXT,
 		quoted_text TEXT,
 		quoted_sender TEXT,
+		quoted_chat_id TEXT,
+		quoted_chat_name TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
 		is_view_once BOOLEAN,
@@ -1005,6 +1017,8 @@ func TestRevokeMessagePersistenceAndNotification(t *testing.T) {
 		quoted_id TEXT,
 		quoted_text TEXT,
 		quoted_sender TEXT,
+		quoted_chat_id TEXT,
+		quoted_chat_name TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
 		is_view_once BOOLEAN,
@@ -1706,6 +1720,8 @@ func TestMessageReceiptsAndPresence(t *testing.T) {
 			quoted_id TEXT,
 			quoted_text TEXT,
 			quoted_sender TEXT,
+			quoted_chat_id TEXT,
+			quoted_chat_name TEXT,
 			is_edit BOOLEAN,
 			raw_message BLOB,
 			status TEXT
@@ -1833,6 +1849,8 @@ func TestHistorySyncArchivedChats(t *testing.T) {
 		quoted_id TEXT,
 		quoted_text TEXT,
 		quoted_sender TEXT,
+		quoted_chat_id TEXT,
+		quoted_chat_name TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
 		is_view_once BOOLEAN,
@@ -1851,6 +1869,8 @@ func TestHistorySyncArchivedChats(t *testing.T) {
 		quoted_id TEXT,
 		quoted_text TEXT,
 		quoted_sender TEXT,
+		quoted_chat_id TEXT,
+		quoted_chat_name TEXT,
 		is_edit BOOLEAN,
 		is_revoke BOOLEAN,
 		is_view_once BOOLEAN,
@@ -2302,5 +2322,142 @@ func TestUndecryptableViewOnceMessage(t *testing.T) {
 	})
 	if !strippedOK || !strippedMsg.IsViewOnce || strippedMsg.Type != domain.MessageTypeText || strippedMsg.Body != "(open on phone to view)" {
 		t.Fatalf("expected stripped view-once image to fall back cleanly, got ok=%v msg=%+v", strippedOK, strippedMsg)
+	}
+}
+
+func TestPrivateReplyContextInfoAndPersistence(t *testing.T) {
+	localDB, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatalf("Failed to open in-memory db: %v", err)
+	}
+	defer func() { _ = localDB.Close() }()
+
+	_, err = localDB.Exec(`
+		CREATE TABLE IF NOT EXISTS watui_groups (
+			jid TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			updated_at INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS watui_messages (
+			id TEXT PRIMARY KEY,
+			chat_id TEXT NOT NULL,
+			chat_name TEXT,
+			sender TEXT NOT NULL,
+			sender_name TEXT,
+			timestamp INTEGER NOT NULL,
+			body TEXT,
+			type TEXT,
+			is_from_me BOOLEAN,
+			quoted_id TEXT,
+			quoted_text TEXT,
+			quoted_sender TEXT,
+			quoted_chat_id TEXT,
+			quoted_chat_name TEXT,
+			is_edit BOOLEAN,
+			is_revoke BOOLEAN,
+			is_view_once BOOLEAN,
+			raw_message BLOB,
+			status TEXT
+		);
+		CREATE TABLE IF NOT EXISTS watui_unread_messages (
+			id TEXT PRIMARY KEY,
+			chat_id TEXT NOT NULL,
+			chat_name TEXT,
+			sender TEXT NOT NULL,
+			sender_name TEXT,
+			timestamp INTEGER NOT NULL,
+			body TEXT,
+			type TEXT,
+			is_from_me BOOLEAN,
+			quoted_id TEXT,
+			quoted_text TEXT,
+			quoted_sender TEXT,
+			quoted_chat_id TEXT,
+			quoted_chat_name TEXT,
+			is_edit BOOLEAN,
+			is_revoke BOOLEAN,
+			is_view_once BOOLEAN,
+			raw_message BLOB
+		);`)
+	if err != nil {
+		t.Fatalf("Failed to create tables: %v", err)
+	}
+
+	persistTrue := true
+	adapter := &Adapter{
+		localDB: localDB,
+		appConfig: &config.Config{
+			PersistChatHistory:   &persistTrue,
+			CycleMsgCountPerChat: 30,
+		},
+	}
+
+	groupJID := "120363000111222333@g.us"
+	senderJID := "15551234567:2@s.whatsapp.net"
+	dmJID := types.NewJID("15551234567", types.DefaultUserServer)
+
+	_, err = localDB.Exec(`INSERT INTO watui_groups (jid, name, updated_at) VALUES (?, ?, ?)`, groupJID, "Design Team", time.Now().Unix())
+	if err != nil {
+		t.Fatalf("failed to seed watui_groups: %v", err)
+	}
+
+	// 1. Outgoing ContextInfo includes RemoteJID + cleaned Participant for private reply
+	ctxInfo := adapter.buildOutgoingContextInfo("GRP_MSG_1", "Meet at 5?", senderJID, groupJID, nil)
+	if ctxInfo == nil {
+		t.Fatalf("expected non-nil ContextInfo")
+	}
+	if ctxInfo.GetStanzaID() != "GRP_MSG_1" {
+		t.Errorf("expected StanzaID GRP_MSG_1, got %q", ctxInfo.GetStanzaID())
+	}
+	if ctxInfo.GetParticipant() != dmJID.String() {
+		t.Errorf("expected non-AD Participant %q, got %q", dmJID.String(), ctxInfo.GetParticipant())
+	}
+	if ctxInfo.GetRemoteJID() != groupJID {
+		t.Errorf("expected RemoteJID %q, got %q", groupJID, ctxInfo.GetRemoteJID())
+	}
+	if ctxInfo.QuotedMessage == nil || ctxInfo.QuotedMessage.GetConversation() != "Meet at 5?" {
+		t.Errorf("expected QuotedMessage preserved, got %+v", ctxInfo.QuotedMessage)
+	}
+
+	// 2. Incoming private reply extracts RemoteJID as QuotedChatID + resolves group name
+	ts := time.Unix(1700000100, 0)
+	evtMsg, ok := adapter.extractDomainMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: dmJID, Sender: dmJID},
+			ID:            "PRIV_IN_1",
+			Timestamp:     ts,
+		},
+		Message: &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String("Sounds good"),
+				ContextInfo: ctxInfo,
+			},
+		},
+	})
+	if !ok {
+		t.Fatalf("expected incoming private reply to extract cleanly")
+	}
+	if evtMsg.QuotedChatID != groupJID || evtMsg.QuotedChatName != "Design Team" {
+		t.Fatalf("expected QuotedChatID=%q QuotedChatName=%q, got %q / %q", groupJID, "Design Team", evtMsg.QuotedChatID, evtMsg.QuotedChatName)
+	}
+
+	// 3. History & unread SQLite round-trip preserves QuotedChatID and QuotedChatName
+	adapter.saveHistoryMessage(evtMsg)
+	adapter.saveUnreadMessage(evtMsg)
+
+	hist, err := adapter.GetChatHistory(context.Background(), dmJID.String(), 5, time.Time{})
+	if err != nil || len(hist) != 1 {
+		t.Fatalf("expected 1 history msg, got len=%d err=%v", len(hist), err)
+	}
+	if hist[0].QuotedChatID != groupJID || hist[0].QuotedChatName != "Design Team" {
+		t.Errorf("history round-trip lost quoted group info: %+v", hist[0])
+	}
+
+	unreads, err := adapter.GetUnreadMessages(context.Background())
+	if err != nil || len(unreads) != 1 {
+		t.Fatalf("expected 1 unread msg, got len=%d err=%v", len(unreads), err)
+	}
+	if unreads[0].QuotedChatID != groupJID || unreads[0].QuotedChatName != "Design Team" {
+		t.Errorf("unread round-trip lost quoted group info: %+v", unreads[0])
 	}
 }

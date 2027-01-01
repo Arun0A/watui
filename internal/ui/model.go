@@ -3469,6 +3469,14 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 			m.previewStatus = ""
 			return textinput.Blink
 
+		case "alt+r":
+			m.multiSelectedMsgs = make(map[string]struct{})
+			if m.selectedMsgIdx < len(m.activeMsgs) {
+				target := m.activeMsgs[m.selectedMsgIdx]
+				return m.startPrivateReply(target)
+			}
+			return nil
+
 		case "shift+r", "R":
 			m.multiSelectedMsgs = make(map[string]struct{})
 			if m.selectedMsgIdx >= 0 && m.selectedMsgIdx < len(m.activeMsgs) {
@@ -4152,16 +4160,11 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 			if len(files) == 1 {
 				filePath := files[0]
 				return func() tea.Msg {
-					var sentMsg domain.Message
-					var err error
-					if replyTarget != nil {
-						sentMsg, err = m.adapter.SendFileMessage(m.ctx, chatID, filePath, caption, replyTarget.ID, replyTarget.Body, replyTarget.Sender)
-					} else {
-						sentMsg, err = m.adapter.SendFileMessage(m.ctx, chatID, filePath, caption)
-					}
+					sentMsg, err := m.adapter.SendFileMessage(m.ctx, chatID, filePath, caption, sendQuotedArgs(replyTarget)...)
 					if err != nil {
 						return sendErrMsg{ChatID: chatID, Text: text, Err: err}
 					}
+					applyPrivateReplyMetadata(&sentMsg, replyTarget)
 					return messageSentMsg(sentMsg)
 				}
 			} else if len(files) > 1 {
@@ -4172,15 +4175,16 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 						if i == 0 {
 							fileCap = caption
 						}
-						var sentMsg domain.Message
-						var err error
-						if i == 0 && replyTarget != nil {
-							sentMsg, err = m.adapter.SendFileMessage(m.ctx, chatID, f, fileCap, replyTarget.ID, replyTarget.Body, replyTarget.Sender)
-						} else {
-							sentMsg, err = m.adapter.SendFileMessage(m.ctx, chatID, f, fileCap)
+						var qArgs []string
+						if i == 0 {
+							qArgs = sendQuotedArgs(replyTarget)
 						}
+						sentMsg, err := m.adapter.SendFileMessage(m.ctx, chatID, f, fileCap, qArgs...)
 						if err != nil {
 							return sendErrMsg{ChatID: chatID, Text: text, Err: err}
+						}
+						if i == 0 {
+							applyPrivateReplyMetadata(&sentMsg, replyTarget)
 						}
 						sentMsgs = append(sentMsgs, sentMsg)
 					}
@@ -4190,16 +4194,11 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 		}
 
 		return func() tea.Msg {
-			var sentMsg domain.Message
-			var err error
-			if replyTarget != nil {
-				sentMsg, err = m.adapter.SendTextMessage(m.ctx, chatID, text, replyTarget.ID, replyTarget.Body, replyTarget.Sender)
-			} else {
-				sentMsg, err = m.adapter.SendTextMessage(m.ctx, chatID, text)
-			}
+			sentMsg, err := m.adapter.SendTextMessage(m.ctx, chatID, text, sendQuotedArgs(replyTarget)...)
 			if err != nil {
 				return sendErrMsg{ChatID: chatID, Text: text, Err: err}
 			}
+			applyPrivateReplyMetadata(&sentMsg, replyTarget)
 			return messageSentMsg(sentMsg)
 		}
 	}
@@ -4439,6 +4438,182 @@ func (m *Model) openEmojiPicker(token, query string) tea.Cmd {
 	m.emojiOffset = 0
 	m.view = ViewEmojiPicker
 	return textinput.Blink
+}
+
+func cleanNonADJID(jid string) string {
+	jid = strings.TrimSpace(jid)
+	if idx := strings.Index(jid, ":"); idx != -1 {
+		if atIdx := strings.Index(jid, "@"); atIdx != -1 && idx < atIdx {
+			jid = jid[:idx] + jid[atIdx:]
+		}
+	}
+	return jid
+}
+
+func sendQuotedArgs(replyTarget *domain.Message) []string {
+	if replyTarget == nil {
+		return nil
+	}
+	if replyTarget.QuotedChatID != "" {
+		return []string{replyTarget.ID, replyTarget.Body, replyTarget.Sender, replyTarget.QuotedChatID}
+	}
+	return []string{replyTarget.ID, replyTarget.Body, replyTarget.Sender}
+}
+
+func applyPrivateReplyMetadata(sentMsg *domain.Message, replyTarget *domain.Message) {
+	if sentMsg == nil || replyTarget == nil || replyTarget.QuotedChatID == "" {
+		return
+	}
+	if sentMsg.QuotedChatID == "" {
+		sentMsg.QuotedChatID = replyTarget.QuotedChatID
+	}
+	if sentMsg.QuotedChatName == "" && replyTarget.QuotedChatName != "" {
+		sentMsg.QuotedChatName = replyTarget.QuotedChatName
+	}
+}
+
+func (m *Model) resolveQuotedChatLabel(msg domain.Message) string {
+	if msg.QuotedChatName != "" && isRealChatName(msg.QuotedChatName, msg.QuotedChatID) {
+		return m.formatEmoji(msg.QuotedChatName)
+	}
+	if msg.QuotedChatID != "" {
+		m.mu.RLock()
+		chat, exists := m.unreadChats[msg.QuotedChatID]
+		m.mu.RUnlock()
+		if exists && chat != nil && isRealChatName(chat.Name, msg.QuotedChatID) {
+			return m.formatEmoji(chat.Name)
+		}
+		if resolved := m.resolveSenderNameByID(msg.QuotedChatID); resolved != "" && isRealChatName(resolved, msg.QuotedChatID) {
+			return m.formatEmoji(resolved)
+		}
+	}
+	if msg.QuotedChatName != "" {
+		return m.formatEmoji(msg.QuotedChatName)
+	}
+	return ""
+}
+
+// startPrivateReply opens the 1:1 DM with the sender of a group message and stages a private reply quote.
+func (m *Model) startPrivateReply(target domain.Message) tea.Cmd {
+	groupID := target.ChatID
+	if groupID == "" {
+		groupID = m.activeChatID
+	}
+	if !strings.Contains(groupID, "@g.us") {
+		m.previewStatus = "Private reply is only available in group chats"
+		return nil
+	}
+	if target.IsFromMe {
+		m.previewStatus = "Cannot reply privately to your own message"
+		return nil
+	}
+
+	dmChatID := cleanNonADJID(target.Sender)
+	if dmChatID == "" || strings.Contains(dmChatID, "@g.us") {
+		m.previewStatus = "Cannot reply privately: unknown sender"
+		return nil
+	}
+
+	dmName := m.resolveMsgSenderName(target)
+	if dmName == "" || dmName == "Them" {
+		dmName = strings.Split(dmChatID, "@")[0]
+	}
+
+	groupName := m.activeName
+	if groupName == "" {
+		groupName = target.ChatName
+	}
+
+	replyTarget := target
+	replyTarget.ChatID = groupID
+	replyTarget.Sender = dmChatID
+	replyTarget.QuotedChatID = groupID
+	replyTarget.QuotedChatName = groupName
+
+	m.mu.Lock()
+	if m.activeChatID != "" && m.activeChatID != dmChatID {
+		if prevChat, exists := m.unreadChats[m.activeChatID]; exists && prevChat != nil {
+			prevChat.Messages = append([]domain.Message(nil), m.activeMsgs...)
+			prevChat.UnreadCount = 0
+		}
+	}
+
+	m.activeChatID = dmChatID
+	m.activeName = dmName
+	m.activeMsgs = nil
+	var markReadIDs []string
+	var markReadChatID, markReadSender string
+	if chat, exists := m.findChatLocked(dmChatID); exists && chat != nil {
+		if isRealChatName(chat.Name, dmChatID) {
+			m.activeName = chat.Name
+		}
+		seenIDs := make(map[string]bool, len(chat.Messages))
+		for _, item := range chat.Messages {
+			markReadIDs = append(markReadIDs, item.ID)
+			if m.cfg.IsReactionsDisabled() && item.Type == domain.MessageTypeReaction {
+				continue
+			}
+			if item.ID != "" && seenIDs[item.ID] {
+				continue
+			}
+			if item.ID != "" {
+				seenIDs[item.ID] = true
+			}
+			m.activeMsgs = append(m.activeMsgs, item)
+		}
+		markReadChatID = chat.ChatID
+		markReadSender = chat.Sender
+		chat.UnreadCount = 0
+		chat.HasMention = false
+		if m.readChats == nil {
+			m.readChats = make(map[string]bool)
+		}
+		m.readChats[chat.ChatID] = true
+	}
+	if m.readChats == nil {
+		m.readChats = make(map[string]bool)
+	}
+	m.readChats[dmChatID] = true
+	m.mu.Unlock()
+
+	if len(markReadIDs) > 0 && m.adapter != nil {
+		go func(cID, sID string, mIDs []string) {
+			_ = m.adapter.MarkRead(m.ctx, cID, sID, mIDs)
+		}(markReadChatID, markReadSender, markReadIDs)
+	}
+
+	m.groupParticipants = nil
+	m.mentionHints = nil
+	m.mentionCursor = 0
+	m.chatScrollOffset = 0
+	m.navNewMsgCount = 0
+	m.input.Reset()
+	m.input.SetHeight(1)
+	m.input.Focus()
+	m.view = ViewChat
+	m.selectedMsgIdx = -1
+	m.editTargetMsg = nil
+	m.confirmSave = false
+	m.confirmDocAction = false
+	m.promptOpenWith = false
+	m.pendingDocMsg = nil
+	m.pendingOpenWithPath = ""
+	m.pendingDeleteMultiMsgs = nil
+	m.replyToMsg = &replyTarget
+	m.previewStatus = ""
+	m.subscribeChatPresence(dmChatID)
+	mediaIndices := m.getChatMediaIndices()
+	m.selectedMediaIdx = len(mediaIndices) - 1
+
+	cmds := []tea.Cmd{tea.ClearScreen, textinput.Blink}
+	if m.adapter != nil && m.cfg.IsAlwaysLoadHistoryEnabled() && m.cfg.IsHistoryPersistEnabled() {
+		limit := m.cfg.GetCycleMsgCountPerChat()
+		cmds = append(cmds, m.fetchHistoryCmd(dmChatID, limit, time.Time{}, true))
+	}
+	if presCmd := m.subscribePresenceCmd(dmChatID); presCmd != nil {
+		cmds = append(cmds, presCmd)
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) openReactionPicker(target domain.Message) tea.Cmd {
@@ -5304,7 +5479,13 @@ func (m *Model) renderChatMessageLines(cw, start int) []string {
 				}
 			} else if quoteSender != "" && !strings.HasPrefix(quoteContent, quoteSender+":") && !strings.HasPrefix(quoteContent, "Replying to ") && !strings.HasPrefix(quoteContent, "Reacted to ") {
 				if !msg.IsRevoke {
-					quoteContent = quoteSender + ": " + quoteContent
+					quotePrefix := quoteSender
+					if msg.QuotedChatID != "" && msg.QuotedChatID != m.activeChatID {
+						if groupLabel := m.resolveQuotedChatLabel(msg); groupLabel != "" {
+							quotePrefix = quoteSender + " · " + groupLabel
+						}
+					}
+					quoteContent = quotePrefix + ": " + quoteContent
 				}
 			}
 
@@ -5430,13 +5611,21 @@ func (m *Model) renderChatView() []string {
 				replySender = "Them"
 			}
 		}
+		replyPrompt := "↩ Replying to "
+		replyLabel := replySender
+		if m.replyToMsg.QuotedChatID != "" && m.replyToMsg.QuotedChatID != m.activeChatID {
+			replyPrompt = "↩ Replying privately to "
+			if groupLabel := m.resolveQuotedChatLabel(*m.replyToMsg); groupLabel != "" {
+				replyLabel = replySender + " (" + groupLabel + ")"
+			}
+		}
 		replySnippet := strings.ReplaceAll(m.formatMentions(m.replyToMsg.Body), "\n", " ")
-		maxSnippetW := max(15, cw-len(replySender)-25)
+		maxSnippetW := max(15, cw-len(replyPrompt)-len(replyLabel)-18)
 		if len(replySnippet) > maxSnippetW {
 			replySnippet = replySnippet[:maxSnippetW-3] + "..."
 		}
-		replyBarStr = "  " + m.styles.ReplyBarPrompt.Render("↩ Replying to ") +
-			m.styles.ReplyBarSender.Render(replySender) +
+		replyBarStr = "  " + m.styles.ReplyBarPrompt.Render(replyPrompt) +
+			m.styles.ReplyBarSender.Render(replyLabel) +
 			m.styles.ReplyBarSnippet.Render(": "+replySnippet) +
 			m.styles.ReplyBarEsc.Render("  (Esc to cancel)")
 		replyBarLines = 1
@@ -5525,12 +5714,16 @@ func (m *Model) renderChatView() []string {
 	var dynamicHelp string
 
 	if m.selectedMsgIdx >= 0 {
+		replyHint := "[r] Reply"
+		if strings.Contains(m.activeChatID, "@g.us") {
+			replyHint = "[r] Reply · [Alt+R] Priv reply"
+		}
 		if len(m.multiSelectedMsgs) > 0 {
 			dynamicHelp = fmt.Sprintf("[%d selected] [Space] Toggle · [y] Copy · [d/D] Delete · [s] Save · [Esc] Clear", len(m.multiSelectedMsgs))
 		} else if m.selectedMsgIdx < len(m.activeMsgs) && m.activeMsgs[m.selectedMsgIdx].IsMedia() {
-			dynamicHelp = "[j/k] Msg · [i] Info · [Space] Select · [p] Preview · [w] Open with · [r] Reply · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input"
+			dynamicHelp = fmt.Sprintf("[j/k] Msg · [i] Info · [Space] Select · [p] Preview · [w] Open with · %s · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input", replyHint)
 		} else {
-			dynamicHelp = "[j/k] Msg · [i] Info · [Space] Select · [r] Reply · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input"
+			dynamicHelp = fmt.Sprintf("[j/k] Msg · [i] Info · [Space] Select · %s · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input", replyHint)
 		}
 	} else if m.editTargetMsg != nil {
 		dynamicHelp = "[Enter] Save Edit · [Esc] Cancel Edit"

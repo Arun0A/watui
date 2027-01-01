@@ -30,7 +30,10 @@ type mockAdapter struct {
 	mutedChats            map[string]bool
 	lastMuteDuration      time.Duration
 	lastSentText          string
+	lastSentChatID        string
 	lastQuotedID          string
+	lastQuotedSender      string
+	lastQuotedRemoteJID   string
 	lastDeletedID         string
 	lastDeleteForEveryone bool
 	deleteErr             error
@@ -62,13 +65,35 @@ func (m *mockAdapter) IsLoggedIn() bool                  { return true }
 func (m *mockAdapter) OnMessage(h domain.MessageHandler) { m.msgHandler = h }
 func (m *mockAdapter) OnStatus(h domain.StatusHandler)   { m.statusHandler = h }
 func (m *mockAdapter) SendTextMessage(ctx context.Context, c, t string, q ...string) (domain.Message, error) {
+	m.lastSentChatID = c
 	m.lastSentText = t
+	m.lastQuotedID = ""
+	m.lastQuotedSender = ""
+	m.lastQuotedRemoteJID = ""
 	if len(q) > 0 {
 		m.lastQuotedID = q[0]
-	} else {
-		m.lastQuotedID = ""
 	}
-	return domain.Message{ID: "SENT1", ChatID: c, Body: t, QuotedID: m.lastQuotedID}, nil
+	if len(q) > 2 {
+		m.lastQuotedSender = q[2]
+	}
+	if len(q) > 3 {
+		m.lastQuotedRemoteJID = q[3]
+	}
+	var qBody string
+	if len(q) > 1 {
+		qBody = q[1]
+	}
+	return domain.Message{
+		ID:           "SENT1",
+		ChatID:       c,
+		IsFromMe:     true,
+		Type:         domain.MessageTypeText,
+		Body:         t,
+		QuotedID:     m.lastQuotedID,
+		QuotedText:   qBody,
+		QuotedSender: m.lastQuotedSender,
+		QuotedChatID: m.lastQuotedRemoteJID,
+	}, nil
 }
 func (m *mockAdapter) GetContacts(ctx context.Context) ([]domain.Contact, error) {
 	return []domain.Contact{
@@ -7048,5 +7073,102 @@ func TestIsTerminalViewerCrossPlatform(t *testing.T) {
 		if got := isTerminalViewer(tc.cmd); got != tc.want {
 			t.Errorf("isTerminalViewer(%q) = %v, want %v", tc.cmd, got, tc.want)
 		}
+	}
+}
+
+func TestAltRPrivateReplyInGroup(t *testing.T) {
+	adapter := &mockAdapter{}
+	model := NewModel(context.Background(), adapter)
+	model.width = 100
+	model.height = 24
+	model.view = ViewChat
+
+	altR := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}, Alt: true}
+
+	// 1. In a 1:1 DM chat, Alt+R reports that private reply is only for group chats
+	model.activeChatID = "111@s.whatsapp.net"
+	model.activeName = "Alice"
+	model.activeMsgs = []domain.Message{
+		{ID: "DM0", ChatID: "111@s.whatsapp.net", Sender: "111@s.whatsapp.net", SenderName: "Alice", Body: "hi", Timestamp: time.Now()},
+	}
+	model.selectedMsgIdx = 0
+	model.updateChat(altR)
+	if !strings.Contains(model.previewStatus, "group chats") || model.activeChatID != "111@s.whatsapp.net" {
+		t.Fatalf("expected DM guard error and unchanged chat, got status=%q chat=%q", model.previewStatus, model.activeChatID)
+	}
+
+	// 2. In a group chat on your own message, Alt+R refuses self private reply
+	groupID := "120363000111222333@g.us"
+	model.activeChatID = groupID
+	model.activeName = "Project Alpha"
+	model.activeMsgs = []domain.Message{
+		{ID: "G1", ChatID: groupID, Sender: "me", IsFromMe: true, Body: "my group msg", Timestamp: time.Now()},
+		{ID: "G2", ChatID: groupID, Sender: "222:1@s.whatsapp.net", SenderName: "Bob Jones", Body: "meet at 4?", Timestamp: time.Now()},
+	}
+	model.unreadChats[groupID] = &UnreadChat{ChatID: groupID, Name: "Project Alpha", IsGroup: true, Messages: append([]domain.Message(nil), model.activeMsgs...)}
+	model.unreadChats["222@s.whatsapp.net"] = &UnreadChat{
+		ChatID:      "222@s.whatsapp.net",
+		Name:        "Bob Jones",
+		UnreadCount: 1,
+		Messages: []domain.Message{
+			{ID: "OLD_DM", ChatID: "222@s.whatsapp.net", Sender: "222@s.whatsapp.net", SenderName: "Bob Jones", Body: "earlier dm", Timestamp: time.Now().Add(-time.Minute)},
+		},
+	}
+
+	model.selectedMsgIdx = 0
+	model.updateChat(altR)
+	if !strings.Contains(model.previewStatus, "own message") || model.activeChatID != groupID {
+		t.Fatalf("expected own-message guard in group, got status=%q chat=%q", model.previewStatus, model.activeChatID)
+	}
+
+	// 3. Alt+R on Bob's group message opens Bob's DM with existing DM history & private reply bar
+	model.selectedMsgIdx = 1
+	model.updateChat(altR)
+
+	if model.activeChatID != "222@s.whatsapp.net" {
+		t.Fatalf("expected switch to Bob DM '222@s.whatsapp.net', got %q", model.activeChatID)
+	}
+	if model.activeName != "Bob Jones" {
+		t.Errorf("expected activeName 'Bob Jones', got %q", model.activeName)
+	}
+	if model.selectedMsgIdx != -1 || !model.input.Focused() {
+		t.Errorf("expected compose input focused after Alt+R (selectedMsgIdx=%d, focused=%v)", model.selectedMsgIdx, model.input.Focused())
+	}
+	if len(model.activeMsgs) != 1 || model.activeMsgs[0].ID != "OLD_DM" {
+		t.Fatalf("expected existing DM history preloaded, got %+v", model.activeMsgs)
+	}
+	if model.replyToMsg == nil || model.replyToMsg.ID != "G2" || model.replyToMsg.QuotedChatID != groupID || model.replyToMsg.QuotedChatName != "Project Alpha" {
+		t.Fatalf("expected private reply metadata staged, got %+v", model.replyToMsg)
+	}
+
+	view := strings.Join(model.renderChatView(), "\n")
+	if !strings.Contains(view, "Replying privately to") || !strings.Contains(view, "Project Alpha") {
+		t.Errorf("expected reply bar to mention private reply & group name, got:\n%s", view)
+	}
+
+	// 4. Sending message dispatches to Bob's DM with group RemoteJID and preserves group quote label
+	model.input.SetValue("Sure, 4 works")
+	_, sendCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if sendCmd == nil {
+		t.Fatalf("expected send command on Enter")
+	}
+	sentResult := sendCmd()
+	model.Update(sentResult)
+
+	if adapter.lastSentChatID != "222@s.whatsapp.net" || adapter.lastQuotedID != "G2" || adapter.lastQuotedSender != "222@s.whatsapp.net" || adapter.lastQuotedRemoteJID != groupID {
+		t.Fatalf("expected SendTextMessage with DM target & group RemoteJID, got chat=%q qID=%q qSender=%q qRemote=%q",
+			adapter.lastSentChatID, adapter.lastQuotedID, adapter.lastQuotedSender, adapter.lastQuotedRemoteJID)
+	}
+	if model.replyToMsg != nil {
+		t.Errorf("expected replyToMsg cleared after sending")
+	}
+
+	lastMsg := model.activeMsgs[len(model.activeMsgs)-1]
+	if lastMsg.QuotedChatID != groupID || lastMsg.QuotedChatName != "Project Alpha" {
+		t.Errorf("expected sent msg to retain group context, got %+v", lastMsg)
+	}
+	renderedAfter := strings.Join(model.renderChatView(), "\n")
+	if !strings.Contains(renderedAfter, "Project Alpha: meet at 4?") {
+		t.Errorf("expected sent message quote line to display group context, got:\n%s", renderedAfter)
 	}
 }

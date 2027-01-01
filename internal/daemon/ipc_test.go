@@ -15,6 +15,8 @@ type mockAdapter struct {
 	contactsHandler func([]domain.Contact)
 	dismissHandler  func(string)
 	archivedHandler func(string, bool)
+	lastTextQuoted  []string
+	lastFileQuoted  []string
 }
 
 func (m *mockAdapter) Connect(ctx context.Context) error { return nil }
@@ -29,14 +31,23 @@ func (m *mockAdapter) OnContactsUpdated(h func([]domain.Contact)) {
 }
 func (m *mockAdapter) OnChatDismissed(h func(string)) { m.dismissHandler = h }
 func (m *mockAdapter) SendTextMessage(ctx context.Context, chatID string, text string, quotedMsg ...string) (domain.Message, error) {
-	return domain.Message{ID: "TEST1", ChatID: chatID, Body: text}, nil
+	m.lastTextQuoted = append([]string(nil), quotedMsg...)
+	var qRemote string
+	if len(quotedMsg) > 3 {
+		qRemote = quotedMsg[3]
+	}
+	return domain.Message{ID: "TEST1", ChatID: chatID, Body: text, QuotedChatID: qRemote}, nil
 }
 func (m *mockAdapter) SendFileMessage(ctx context.Context, chatID string, filePath string, caption string, quotedMsg ...string) (domain.Message, error) {
-	var qID string
+	m.lastFileQuoted = append([]string(nil), quotedMsg...)
+	var qID, qRemote string
 	if len(quotedMsg) > 0 {
 		qID = quotedMsg[0]
 	}
-	return domain.Message{ID: "FILE1", ChatID: chatID, Body: caption, QuotedID: qID}, nil
+	if len(quotedMsg) > 3 {
+		qRemote = quotedMsg[3]
+	}
+	return domain.Message{ID: "FILE1", ChatID: chatID, Body: caption, QuotedID: qID, QuotedChatID: qRemote}, nil
 }
 func (m *mockAdapter) GetContacts(ctx context.Context) ([]domain.Contact, error) {
 	return []domain.Contact{{JID: "friend@s.whatsapp.net", Name: "My Friend"}}, nil
@@ -164,10 +175,21 @@ func TestIPCEndToEnd(t *testing.T) {
 		t.Errorf("Unexpected unreads: %v, err: %v", unreads, err)
 	}
 
-	// Verify sending message over RPC
-	sent, err := client.SendTextMessage(context.Background(), "friend@s.whatsapp.net", "Hi there!")
-	if err != nil || sent.Body != "Hi there!" {
-		t.Errorf("Unexpected sent message: %v, err: %v", sent, err)
+	// Verify sending message over RPC (including optional QuotedRemoteJID)
+	sent, err := client.SendTextMessage(context.Background(), "friend@s.whatsapp.net", "Hi there!", "Q1", "Orig", "friend@s.whatsapp.net", "120363000111222333@g.us")
+	if err != nil || sent.Body != "Hi there!" || sent.QuotedChatID != "120363000111222333@g.us" {
+		t.Errorf("Unexpected sent message: %+v, err: %v", sent, err)
+	}
+	if len(mock.lastTextQuoted) != 4 || mock.lastTextQuoted[3] != "120363000111222333@g.us" {
+		t.Errorf("Expected QuotedRemoteJID forwarded in SendTextMessage, got %v", mock.lastTextQuoted)
+	}
+
+	sentFile, err := client.SendFileMessage(context.Background(), "friend@s.whatsapp.net", "/tmp/pic.jpg", "Look", "Q2", "Orig2", "friend@s.whatsapp.net", "120363000111222333@g.us")
+	if err != nil || sentFile.QuotedID != "Q2" || sentFile.QuotedChatID != "120363000111222333@g.us" {
+		t.Errorf("Unexpected sent file message: %+v, err: %v", sentFile, err)
+	}
+	if len(mock.lastFileQuoted) != 4 || mock.lastFileQuoted[3] != "120363000111222333@g.us" {
+		t.Errorf("Expected QuotedRemoteJID forwarded in SendFileMessage, got %v", mock.lastFileQuoted)
 	}
 
 	// Verify archived check

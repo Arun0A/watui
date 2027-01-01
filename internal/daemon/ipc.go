@@ -33,20 +33,22 @@ type InitialSnapshot struct {
 }
 
 type SendTextParams struct {
-	ChatID       string `json:"chat_id"`
-	Text         string `json:"text"`
-	QuotedID     string `json:"quoted_id,omitempty"`
-	QuotedBody   string `json:"quoted_body,omitempty"`
-	QuotedSender string `json:"quoted_sender,omitempty"`
+	ChatID          string `json:"chat_id"`
+	Text            string `json:"text"`
+	QuotedID        string `json:"quoted_id,omitempty"`
+	QuotedBody      string `json:"quoted_body,omitempty"`
+	QuotedSender    string `json:"quoted_sender,omitempty"`
+	QuotedRemoteJID string `json:"quoted_remote_jid,omitempty"`
 }
 
 type SendFileParams struct {
-	ChatID       string `json:"chat_id"`
-	FilePath     string `json:"file_path"`
-	Caption      string `json:"caption"`
-	QuotedID     string `json:"quoted_id,omitempty"`
-	QuotedBody   string `json:"quoted_body,omitempty"`
-	QuotedSender string `json:"quoted_sender,omitempty"`
+	ChatID          string `json:"chat_id"`
+	FilePath        string `json:"file_path"`
+	Caption         string `json:"caption"`
+	QuotedID        string `json:"quoted_id,omitempty"`
+	QuotedBody      string `json:"quoted_body,omitempty"`
+	QuotedSender    string `json:"quoted_sender,omitempty"`
+	QuotedRemoteJID string `json:"quoted_remote_jid,omitempty"`
 }
 
 type MarkReadParams struct {
