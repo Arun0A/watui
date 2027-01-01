@@ -3295,6 +3295,37 @@ func (m *Model) jumpToNextMedia() bool {
 	return true
 }
 
+func (m *Model) cycleMediaPrev() bool {
+	m.confirmDocAction = false
+	m.pendingDocMsg = nil
+	mediaIndices := m.getChatMediaIndices()
+	if len(mediaIndices) == 0 {
+		m.previewStatus = "No media found in this chat"
+		return false
+	}
+	targetMediaIdx := len(mediaIndices) - 1
+	if m.selectedMsgIdx >= 0 {
+		targetMediaIdx = -1
+		for i := len(mediaIndices) - 1; i >= 0; i-- {
+			if mediaIndices[i] < m.selectedMsgIdx {
+				targetMediaIdx = i
+				break
+			}
+		}
+		if targetMediaIdx == -1 {
+			targetMediaIdx = len(mediaIndices) - 1
+		}
+	} else if m.selectedMediaIdx >= 0 && m.selectedMediaIdx < len(mediaIndices) {
+		targetMediaIdx = m.selectedMediaIdx
+	}
+	m.selectedMediaIdx = targetMediaIdx
+	m.selectedMsgIdx = mediaIndices[m.selectedMediaIdx]
+	m.input.Blur()
+	m.scrollToMessage(m.selectedMsgIdx)
+	m.previewStatus = fmt.Sprintf("Media %d/%d (%s)", m.selectedMediaIdx+1, len(mediaIndices), m.activeMsgs[m.selectedMsgIdx].Type)
+	return true
+}
+
 func (m *Model) jumpToPrevMedia() bool {
 	m.confirmDocAction = false
 	m.pendingDocMsg = nil
@@ -3804,7 +3835,11 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 			}
 			return nil
 
-		case "alt+shift+k", "alt+K", "alt+shift+up", "alt+left", "K", "shift+up", "M", "[":
+		case "alt+m":
+			m.cycleMediaPrev()
+			return nil
+
+		case "alt+shift+k", "alt+K", "alt+shift+up", "alt+left", "K", "shift+up", "M", "alt+M", "alt+shift+m", "[":
 			m.jumpToPrevMedia()
 			return nil
 
@@ -3955,22 +3990,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 		return nil
 
 	case "alt+m":
-		if m.selectedMsgIdx < 0 {
-			mediaIndices := m.getChatMediaIndices()
-			if len(mediaIndices) == 0 {
-				m.previewStatus = "No media found in this chat"
-				return nil
-			}
-			if m.selectedMediaIdx < 0 || m.selectedMediaIdx >= len(mediaIndices) {
-				m.selectedMediaIdx = len(mediaIndices) - 1
-			}
-			m.selectedMsgIdx = mediaIndices[m.selectedMediaIdx]
-			m.input.Blur()
-			m.scrollToMessage(m.selectedMsgIdx)
-			m.previewStatus = fmt.Sprintf("Media %d/%d (%s)", m.selectedMediaIdx+1, len(mediaIndices), m.activeMsgs[m.selectedMsgIdx].Type)
-			return nil
-		}
-		m.jumpToNextMedia()
+		m.cycleMediaPrev()
 		return nil
 
 	case "alt+shift+k", "alt+K", "alt+shift+up", "alt+left", "alt+M", "alt+shift+m", "alt+[":

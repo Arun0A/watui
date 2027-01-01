@@ -7172,3 +7172,44 @@ func TestAltRPrivateReplyInGroup(t *testing.T) {
 		t.Errorf("expected sent message quote line to display group context, got:\n%s", renderedAfter)
 	}
 }
+
+func TestAltMCyclesMediaInHoverModeAndWraps(t *testing.T) {
+	model := NewModel(context.Background(), &mockAdapter{})
+	model.width = 80
+	model.height = 24
+	model.view = ViewChat
+	model.activeChatID = "media@s.whatsapp.net"
+	model.activeName = "Media"
+	ts := time.Now()
+	model.activeMsgs = []domain.Message{
+		{ID: "T0", ChatID: model.activeChatID, Type: domain.MessageTypeText, Body: "text 0", Timestamp: ts},
+		{ID: "M1", ChatID: model.activeChatID, Type: domain.MessageTypeImage, Body: "[Image]", Timestamp: ts},
+		{ID: "T2", ChatID: model.activeChatID, Type: domain.MessageTypeText, Body: "text 2", Timestamp: ts},
+		{ID: "M3", ChatID: model.activeChatID, Type: domain.MessageTypeVideo, Body: "[Video]", Timestamp: ts},
+		{ID: "M4", ChatID: model.activeChatID, Type: domain.MessageTypeImage, Body: "[Image]", Timestamp: ts},
+	}
+	model.selectedMsgIdx = -1
+	model.selectedMediaIdx = 2 // latest media (M4)
+	altM := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}, Alt: true}
+
+	// 1st Alt+M from compose jumps to latest media (M4, idx 4)
+	model.updateChat(altM)
+	if model.selectedMsgIdx != 4 {
+		t.Fatalf("expected 1st Alt+M -> idx 4 (M4), got %d", model.selectedMsgIdx)
+	}
+	// 2nd Alt+M in hover mode jumps to previous media (M3, idx 3)
+	model.updateChat(altM)
+	if model.selectedMsgIdx != 3 {
+		t.Fatalf("expected 2nd Alt+M -> idx 3 (M3), got %d", model.selectedMsgIdx)
+	}
+	// 3rd Alt+M jumps to M1 (idx 1)
+	model.updateChat(altM)
+	if model.selectedMsgIdx != 1 {
+		t.Fatalf("expected 3rd Alt+M -> idx 1 (M1), got %d", model.selectedMsgIdx)
+	}
+	// 4th Alt+M wraps back to latest media (M4, idx 4)
+	model.updateChat(altM)
+	if model.selectedMsgIdx != 4 {
+		t.Fatalf("expected 4th Alt+M wrap -> idx 4 (M4), got %d", model.selectedMsgIdx)
+	}
+}
