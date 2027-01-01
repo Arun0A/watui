@@ -16,8 +16,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/atotto/clipboard"
-	osc52 "github.com/aymanbagabas/go-osc52/v2"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -3230,10 +3228,7 @@ var openInBrowser = func(url string) error {
 	return nil
 }
 
-var clipboardWriteAll = func(text string) error {
-	_, _ = fmt.Fprint(os.Stderr, osc52.New(text))
-	return clipboard.WriteAll(text)
-}
+var clipboardWriteAll = WriteClipboard
 
 func copyToClipboard(text string) error {
 	return clipboardWriteAll(text)
