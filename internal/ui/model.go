@@ -1076,29 +1076,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		m.activeMsgs = append(newOlder, m.activeMsgs...)
-		if m.selectedMsgIdx >= 0 {
-			m.selectedMsgIdx += len(newOlder)
-			m.syncSelectedMediaIdx()
-		} else {
-			mediaIndices := m.getChatMediaIndices()
-			if m.selectedMediaIdx < 0 || m.selectedMediaIdx >= len(mediaIndices) {
-				m.selectedMediaIdx = len(mediaIndices) - 1
-			} else {
-				addedMedia := 0
-				for _, nm := range newOlder {
-					if nm.IsMedia() {
-						addedMedia++
-					}
-				}
-				m.selectedMediaIdx = min(len(mediaIndices)-1, m.selectedMediaIdx+addedMedia)
-			}
-		}
 		if !msg.AutoLoad {
-			if m.selectedMsgIdx >= 0 {
-				m.previewStatus = fmt.Sprintf("Loaded %d older · Message %d/%d", len(newOlder), m.selectedMsgIdx+1, len(m.activeMsgs))
-			} else {
-				m.previewStatus = fmt.Sprintf("Loaded %d older message(s)", len(newOlder))
-			}
+			m.previewStatus = fmt.Sprintf("Loaded %d older message(s)", len(newOlder))
 		}
 		m.mu.Lock()
 		if chat, exists := m.unreadChats[msg.ChatID]; exists {
@@ -3316,37 +3295,6 @@ func (m *Model) jumpToNextMedia() bool {
 	return true
 }
 
-func (m *Model) cycleMediaPrev() bool {
-	m.confirmDocAction = false
-	m.pendingDocMsg = nil
-	mediaIndices := m.getChatMediaIndices()
-	if len(mediaIndices) == 0 {
-		m.previewStatus = "No media found in this chat"
-		return false
-	}
-	targetMediaIdx := len(mediaIndices) - 1
-	if m.selectedMsgIdx >= 0 {
-		targetMediaIdx = -1
-		for i := len(mediaIndices) - 1; i >= 0; i-- {
-			if mediaIndices[i] < m.selectedMsgIdx {
-				targetMediaIdx = i
-				break
-			}
-		}
-		if targetMediaIdx == -1 {
-			targetMediaIdx = len(mediaIndices) - 1
-		}
-	} else if m.selectedMediaIdx >= 0 && m.selectedMediaIdx < len(mediaIndices) {
-		targetMediaIdx = m.selectedMediaIdx
-	}
-	m.selectedMediaIdx = targetMediaIdx
-	m.selectedMsgIdx = mediaIndices[m.selectedMediaIdx]
-	m.input.Blur()
-	m.scrollToMessage(m.selectedMsgIdx)
-	m.previewStatus = fmt.Sprintf("Media %d/%d (%s)", m.selectedMediaIdx+1, len(mediaIndices), m.activeMsgs[m.selectedMsgIdx].Type)
-	return true
-}
-
 func (m *Model) jumpToPrevMedia() bool {
 	m.confirmDocAction = false
 	m.pendingDocMsg = nil
@@ -3856,11 +3804,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 			}
 			return nil
 
-		case "alt+m":
-			m.cycleMediaPrev()
-			return nil
-
-		case "alt+shift+k", "alt+K", "alt+shift+up", "alt+left", "K", "shift+up", "M", "alt+M", "alt+shift+m", "[":
+		case "alt+shift+k", "alt+K", "alt+shift+up", "alt+left", "K", "shift+up", "M", "[":
 			m.jumpToPrevMedia()
 			return nil
 
@@ -4011,7 +3955,22 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 		return nil
 
 	case "alt+m":
-		m.cycleMediaPrev()
+		if m.selectedMsgIdx < 0 {
+			mediaIndices := m.getChatMediaIndices()
+			if len(mediaIndices) == 0 {
+				m.previewStatus = "No media found in this chat"
+				return nil
+			}
+			if m.selectedMediaIdx < 0 || m.selectedMediaIdx >= len(mediaIndices) {
+				m.selectedMediaIdx = len(mediaIndices) - 1
+			}
+			m.selectedMsgIdx = mediaIndices[m.selectedMediaIdx]
+			m.input.Blur()
+			m.scrollToMessage(m.selectedMsgIdx)
+			m.previewStatus = fmt.Sprintf("Media %d/%d (%s)", m.selectedMediaIdx+1, len(mediaIndices), m.activeMsgs[m.selectedMsgIdx].Type)
+			return nil
+		}
+		m.jumpToNextMedia()
 		return nil
 
 	case "alt+shift+k", "alt+K", "alt+shift+up", "alt+left", "alt+M", "alt+shift+m", "alt+[":
@@ -5155,22 +5114,14 @@ func (m *Model) renderUnreadListView() []string {
 
 	statusText := string(m.status)
 	if m.showArchived {
-		if m.showHints() {
-			statusText = fmt.Sprintf("archived (%d chats) · [a/Esc] back to unreads", len(m.chatOrder))
-		} else {
-			statusText = fmt.Sprintf("archived (%d chats)", len(m.chatOrder))
-		}
+		statusText = fmt.Sprintf("archived (%d chats) · [a/Esc] back to unreads", len(m.chatOrder))
 	} else if m.status == domain.StatusConnected {
 		statusText = fmt.Sprintf("connected · %d unread", unreadCount)
 	} else if m.status == domain.StatusClientOutdated {
 		statusText = "client outdated · update watui"
 	}
 	if !m.showArchived && archivedCount > 0 {
-		if m.showHints() {
-			statusText += fmt.Sprintf(" · [a] %d archived", archivedCount)
-		} else {
-			statusText += fmt.Sprintf(" · %d archived", archivedCount)
-		}
+		statusText += fmt.Sprintf(" · [a] %d archived", archivedCount)
 	}
 
 	var headerText string
@@ -5211,23 +5162,19 @@ func (m *Model) renderUnreadListView() []string {
 			lines = append(lines, "  Archived Inbox Zero")
 			lines = append(lines, "")
 			lines = append(lines, "  No archived chats with unread messages.")
-			if m.showHints() {
-				lines = append(lines, "")
-				lines = append(lines, m.styles.Status.Render("  Press [a] or [Esc] to return to unread messages."))
-			}
+			lines = append(lines, "")
+			lines = append(lines, m.styles.Status.Render("  Press [a] or [Esc] to return to unread messages."))
 			lines = append(lines, "")
 		} else {
 			lines = append(lines, "  Inbox Zero")
 			lines = append(lines, "")
 			lines = append(lines, "  No unread messages.")
-			if m.showHints() {
+			lines = append(lines, "")
+			if archivedCount > 0 {
+				lines = append(lines, m.styles.Status.Render(fmt.Sprintf("  Press [a] to view %d archived chat(s) with unread messages.", archivedCount)))
 				lines = append(lines, "")
-				if archivedCount > 0 {
-					lines = append(lines, m.styles.Status.Render(fmt.Sprintf("  Press [a] to view %d archived chat(s) with unread messages.", archivedCount)))
-					lines = append(lines, "")
-				}
-				lines = append(lines, m.styles.Status.Render("  Press [n] to compose to a contact, or wait for incoming messages."))
 			}
+			lines = append(lines, m.styles.Status.Render("  Press [n] to compose to a contact, or wait for incoming messages."))
 			lines = append(lines, "")
 		}
 	} else {
@@ -5298,11 +5245,7 @@ func (m *Model) renderUnreadListView() []string {
 
 				lastMsg = clean
 			} else if chat.IsPinned {
-				if m.showHints() {
-					lastMsg = "(pinned · press enter to chat)"
-				} else {
-					lastMsg = "(pinned)"
-				}
+				lastMsg = "(pinned · press enter to chat)"
 			}
 
 			maxMsgLen := max(15, cw-10)
@@ -5610,13 +5553,8 @@ func (m *Model) renderChatView() []string {
 	}
 	activeTitle := m.formatEmoji(m.activeName)
 	leftTitle := fmt.Sprintf("%s %s%s%s", m.styles.Title.Render(chatPrefix), m.styles.SelectedTitle.Render(activeTitle), presenceBadge, ephBadge)
-	escSuffixLen := 0
-	leftPart := leftTitle
-	if m.showHints() {
-		escBack := m.styles.Status.Render("· [Esc] Back")
-		leftPart = fmt.Sprintf("%s  %s", leftTitle, escBack)
-		escSuffixLen = len(" · [Esc] Back")
-	}
+	escBack := m.styles.Status.Render("· [Esc] Back")
+	leftPart := fmt.Sprintf("%s  %s", leftTitle, escBack)
 
 	rightPart := ""
 	if m.activeChatID != "" {
@@ -5632,18 +5570,13 @@ func (m *Model) renderChatView() []string {
 		headerText = leftPart + spaces + rightPart
 	} else if rightPart != "" && rightW+10 < cw {
 		// Truncate name so JID still fits flush to the right
-		availForName := max(3, cw-rightW-len(chatPrefix)-lipgloss.Width(presenceBadge)-lipgloss.Width(ephBadge)-escSuffixLen-5)
+		availForName := max(3, cw-rightW-len(chatPrefix)-lipgloss.Width(presenceBadge)-lipgloss.Width(ephBadge)-len(" · [Esc] Back")-5)
 		truncName := activeTitle
 		if len(truncName) > availForName {
 			truncName = truncName[:max(1, availForName-1)] + "…"
 		}
 		leftTitle = fmt.Sprintf("%s %s%s%s", m.styles.Title.Render(chatPrefix), m.styles.SelectedTitle.Render(truncName), presenceBadge, ephBadge)
-		if m.showHints() {
-			escBack := m.styles.Status.Render("· [Esc] Back")
-			leftPart = fmt.Sprintf("%s  %s", leftTitle, escBack)
-		} else {
-			leftPart = leftTitle
-		}
+		leftPart = fmt.Sprintf("%s  %s", leftTitle, escBack)
 		leftW = lipgloss.Width(leftPart)
 		spaces := strings.Repeat(" ", max(1, cw-leftW-rightW))
 		headerText = leftPart + spaces + rightPart
@@ -5661,11 +5594,7 @@ func (m *Model) renderChatView() []string {
 		for len(lines) < m.maxCanvasHeight()-2 {
 			lines = append(lines, "")
 		}
-		if m.showHints() {
-			lines = append(lines, m.styles.Help.Render("[Esc/q/i] Close Message Info · [j/k] Scroll"))
-		} else {
-			lines = append(lines, "")
-		}
+		lines = append(lines, m.styles.Help.Render("[Esc/q/i] Close Message Info · [j/k] Scroll"))
 		return lines
 	}
 
@@ -5697,10 +5626,8 @@ func (m *Model) renderChatView() []string {
 		}
 		replyBarStr = "  " + m.styles.ReplyBarPrompt.Render(replyPrompt) +
 			m.styles.ReplyBarSender.Render(replyLabel) +
-			m.styles.ReplyBarSnippet.Render(": "+replySnippet)
-		if m.showHints() {
-			replyBarStr += m.styles.ReplyBarEsc.Render("  (Esc to cancel)")
-		}
+			m.styles.ReplyBarSnippet.Render(": "+replySnippet) +
+			m.styles.ReplyBarEsc.Render("  (Esc to cancel)")
 		replyBarLines = 1
 	}
 
@@ -5713,20 +5640,15 @@ func (m *Model) renderChatView() []string {
 			origSnippet = origSnippet[:maxSnippetW-3] + "..."
 		}
 		editBarStr = "  " + m.styles.EditBarPrompt.Render("✎ Editing: ") +
-			m.styles.EditBarSnippet.Render(origSnippet)
-		if m.showHints() {
-			editBarStr += m.styles.EditBarEsc.Render("  (Enter to save, Esc to cancel)")
-		}
+			m.styles.EditBarSnippet.Render(origSnippet) +
+			m.styles.EditBarEsc.Render("  (Enter to save, Esc to cancel)")
 		editBarLines = 1
 	}
 
 	var mentionHintLines []string
 	if len(m.mentionHints) > 0 {
-		header := "  " + m.styles.MentionHeaderPrompt.Render("@ Mention:")
-		if m.showHints() {
-			header = "  " + m.styles.MentionHeaderPrompt.Render("@ Mention") +
-				m.styles.MentionHeaderEsc.Render(" [Tab/Enter: tag · Ctrl+N/P: select · Esc: close]:")
-		}
+		header := "  " + m.styles.MentionHeaderPrompt.Render("@ Mention") +
+			m.styles.MentionHeaderEsc.Render(" [Tab/Enter: tag · Ctrl+N/P: select · Esc: close]:")
 		mentionHintLines = append(mentionHintLines, header)
 
 		maxVisible := 4
@@ -5781,11 +5703,9 @@ func (m *Model) renderChatView() []string {
 		}
 
 		if len(m.mentionHints) > maxVisible {
-			footerLabel := fmt.Sprintf("... (%d/%d matches)", m.mentionCursor+1, len(m.mentionHints))
-			if m.showHints() {
-				footerLabel = fmt.Sprintf("... (%d/%d matches · type to filter)", m.mentionCursor+1, len(m.mentionHints))
-			}
-			footer := "    " + m.styles.MentionFooter.Render(footerLabel)
+			footer := "    " + m.styles.MentionFooter.Render(
+				fmt.Sprintf("... (%d/%d matches · type to filter)", m.mentionCursor+1, len(m.mentionHints)),
+			)
 			mentionHintLines = append(mentionHintLines, footer)
 		}
 	}
@@ -6191,15 +6111,10 @@ func (m *Model) renderEmojiPickerView() []string {
 		headerTitle = "Select Emoji"
 		headerSubtitle = "· Enter to insert · Esc to cancel · Ctrl+N/P to navigate"
 	}
-	var headerText string
-	if m.showHints() {
-		headerText = fmt.Sprintf("%s  %s",
-			m.styles.Title.Render(headerTitle),
-			m.styles.Status.Render(headerSubtitle),
-		)
-	} else {
-		headerText = m.styles.Title.Render(headerTitle)
-	}
+	headerText := fmt.Sprintf("%s  %s",
+		m.styles.Title.Render(headerTitle),
+		m.styles.Status.Render(headerSubtitle),
+	)
 	divider := m.styles.Divider.Render(strings.Repeat("─", cw))
 	lines = append(lines, headerText, divider, "")
 
@@ -6402,14 +6317,7 @@ func renderWrappedStyledText(style lipgloss.Style, raw string, maxWidth int) []s
 	return out
 }
 
-func (m *Model) showHints() bool {
-	return m.cfg.IsHintsEnabled()
-}
-
 func (m *Model) buildFooterLines(cw int, help string, includeNewMsg bool) []string {
-	if !m.showHints() {
-		help = ""
-	}
 	newMsgNotice := ""
 	if includeNewMsg && m.selectedMsgIdx >= 0 && m.navNewMsgCount > 0 && m.chatScrollOffset > 0 {
 		if m.navNewMsgCount == 1 {

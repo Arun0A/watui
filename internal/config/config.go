@@ -151,12 +151,6 @@ type Config struct {
 	EnableClipboardPaste  *bool `json:"enable_clipboard_paste" yaml:"enable_clipboard_paste"`
 	DisableClipboardPaste *bool `json:"disable_clipboard_paste" yaml:"disable_clipboard_paste"`
 
-	// ShowHints controls whether keyboard shortcut hints are displayed across the UI (default: true).
-	ShowHints    *bool `json:"show_hints" yaml:"show_hints"`
-	Hints        *bool `json:"hints" yaml:"hints"`
-	DisableHints *bool `json:"disable_hints" yaml:"disable_hints"`
-	HideHints    *bool `json:"hide_hints" yaml:"hide_hints"`
-
 	// ExpireMedia controls after how many hours of last access cached media files expire (default: 72 hours / 3 days).
 	// Set to 0 to disable automatic expiration.
 	ExpireMedia *int `json:"expire_media" yaml:"expire_media"`
@@ -423,26 +417,6 @@ func (c *Config) IsClipboardPasteEnabled() bool {
 	}
 	if c.ClipboardPaste != nil {
 		return *c.ClipboardPaste
-	}
-	return true
-}
-
-// IsHintsEnabled reports whether keyboard shortcut hints should be displayed in the UI (default: true).
-func (c *Config) IsHintsEnabled() bool {
-	if c == nil {
-		return true
-	}
-	if c.DisableHints != nil && *c.DisableHints {
-		return false
-	}
-	if c.HideHints != nil && *c.HideHints {
-		return false
-	}
-	if c.ShowHints != nil {
-		return *c.ShowHints
-	}
-	if c.Hints != nil {
-		return *c.Hints
 	}
 	return true
 }
@@ -802,22 +776,6 @@ func loadFileWithDepth(path string, depth int) (*Config, error) {
 				if b, ok := v.(bool); ok {
 					cfg.DisableClipboardPaste = &b
 				}
-			case "show-hints":
-				if b, ok := v.(bool); ok {
-					cfg.ShowHints = &b
-				}
-			case "hints":
-				if b, ok := v.(bool); ok {
-					cfg.Hints = &b
-				}
-			case "disable-hints":
-				if b, ok := v.(bool); ok {
-					cfg.DisableHints = &b
-				}
-			case "hide-hints":
-				if b, ok := v.(bool); ok {
-					cfg.HideHints = &b
-				}
 			}
 		}
 	}
@@ -968,18 +926,6 @@ func mergeConfig(base, overlay *Config) {
 	}
 	if overlay.DisableClipboardPaste != nil {
 		base.DisableClipboardPaste = overlay.DisableClipboardPaste
-	}
-	if overlay.ShowHints != nil {
-		base.ShowHints = overlay.ShowHints
-	}
-	if overlay.Hints != nil {
-		base.Hints = overlay.Hints
-	}
-	if overlay.DisableHints != nil {
-		base.DisableHints = overlay.DisableHints
-	}
-	if overlay.HideHints != nil {
-		base.HideHints = overlay.HideHints
 	}
 	if overlay.ExpireMedia != nil {
 		base.ExpireMedia = overlay.ExpireMedia

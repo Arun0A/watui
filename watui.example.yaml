@@ -179,9 +179,3 @@
 #             cannot render properly.
 #
 # display_emoji: icon
-
-# 19. Keyboard Shortcut Hints
-# Controls whether keyboard shortcut hints are displayed across the UI (true by default).
-# Set to false for a cleaner interface once you are familiar with the keybindings.
-#
-# show_hints: true

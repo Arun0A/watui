@@ -64,8 +64,7 @@ var allKeybindGroups = []keybindGroup{
 			{key: "PgUp / Ctrl+Y", desc: "Scroll chat history up 5 lines"},
 			{key: "PgDn / Ctrl+D / Ctrl+E", desc: "Scroll chat history down 5 lines"},
 			{key: "Alt+J / Alt+K", desc: "Enter message navigation / hover mode"},
-			{key: "Alt+M", desc: "Cycle through older media messages (wraps around)"},
-			{key: "Alt+Shift+J / K", desc: "Jump to next / previous media message"},
+			{key: "Alt+M / Alt+Shift+J/K", desc: "Jump to next / previous media message"},
 		},
 	},
 	{
