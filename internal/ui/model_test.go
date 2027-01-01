@@ -6901,8 +6901,11 @@ func TestChatHoverHintsWrapWithinContentWidth(t *testing.T) {
 	cw := model.contentWidth()
 	joined := strings.Join(lines, "\n")
 
-	if !strings.Contains(joined, "[w] Open with") || !strings.Contains(joined, "[Esc] Input") {
-		t.Errorf("expected full hover hints including '[w] Open with' and '[Esc] Input', got:\n%s", joined)
+	if !strings.Contains(joined, "[p] Preview") || !strings.Contains(joined, "[w] Open") || !strings.Contains(joined, "[s] Save") {
+		t.Errorf("expected contextual media hover hints, got:\n%s", joined)
+	}
+	if strings.Contains(joined, "[e] Edit") || strings.Contains(joined, "[i] Info") || strings.Contains(joined, "[j/k] Msg") || strings.Contains(joined, "[Space] Select") {
+		t.Errorf("expected irrelevant/verbose hover hints omitted for received media, got:\n%s", joined)
 	}
 	for i, l := range lines {
 		if w := lipgloss.Width(l); w > cw {
@@ -6910,12 +6913,25 @@ func TestChatHoverHintsWrapWithinContentWidth(t *testing.T) {
 		}
 	}
 
-	// Plain text hover should omit media-only preview/open-with hints
+	// Plain text hover should omit media-only preview/open hints and include copy/reply
 	model.activeMsgs[0].Type = domain.MessageTypeText
 	model.activeMsgs[0].Body = "plain text"
 	textHoverJoined := strings.Join(model.renderChatView(), "\n")
-	if strings.Contains(textHoverJoined, "[w] Open with") || strings.Contains(textHoverJoined, "[p] Preview") {
+	if strings.Contains(textHoverJoined, "[w] Open") || strings.Contains(textHoverJoined, "[p] Preview") {
 		t.Errorf("expected media hover hints omitted for plain text, got:\n%s", textHoverJoined)
+	}
+	if !strings.Contains(textHoverJoined, "[r] Reply") || !strings.Contains(textHoverJoined, "[y] Copy") || strings.Contains(textHoverJoined, "[l] Link") {
+		t.Errorf("expected contextual text hover hints without link hint, got:\n%s", textHoverJoined)
+	}
+
+	// Sent text message with a link shows [e] Edit, [l] Link, [i] Info, [d/D] Del
+	model.activeMsgs[0].IsFromMe = true
+	model.activeMsgs[0].Body = "check https://example.com"
+	sentLinkJoined := strings.Join(model.renderChatView(), "\n")
+	for _, want := range []string{"[e] Edit", "[l] Link", "[i] Info", "[d/D] Del"} {
+		if !strings.Contains(sentLinkJoined, want) {
+			t.Errorf("expected %q for sent message with link, got:\n%s", want, sentLinkJoined)
+		}
 	}
 }
 
@@ -7048,5 +7064,200 @@ func TestIsTerminalViewerCrossPlatform(t *testing.T) {
 		if got := isTerminalViewer(tc.cmd); got != tc.want {
 			t.Errorf("isTerminalViewer(%q) = %v, want %v", tc.cmd, got, tc.want)
 		}
+	}
+}
+
+func TestHistoryLoadPreservesHoveredMessage(t *testing.T) {
+	adapter := &mockAdapter{historyMessages: make(map[string][]domain.Message)}
+	chatID := "hist@s.whatsapp.net"
+	baseTime := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+
+	// 15 messages total; start with latest 10 loaded in activeMsgs
+	for i := 1; i <= 15; i++ {
+		msgType := domain.MessageTypeText
+		body := fmt.Sprintf("Msg %d", i)
+		if i == 3 || i == 9 {
+			msgType = domain.MessageTypeImage
+			body = "[Image]"
+		}
+		adapter.historyMessages[chatID] = append(adapter.historyMessages[chatID], domain.Message{
+			ID:        fmt.Sprintf("H%d", i),
+			ChatID:    chatID,
+			Timestamp: baseTime.Add(time.Duration(i) * time.Minute),
+			Type:      msgType,
+			Body:      body,
+		})
+	}
+
+	persistTrue := true
+	cfg := &config.Config{PersistChatHistory: &persistTrue}
+	model := NewModel(context.Background(), adapter, cfg)
+	model.view = ViewChat
+	model.activeChatID = chatID
+	model.activeMsgs = append([]domain.Message(nil), adapter.historyMessages[chatID][5:]...) // H6..H15 (10 msgs)
+	model.selectedMsgIdx = 1                                                                   // H7 (2/10)
+	model.syncSelectedMediaIdx()
+
+	// Ctrl+U prepends H1..H5 (5 older msgs)
+	m, cmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	if cmd == nil {
+		t.Fatalf("expected fetchHistoryCmd on Ctrl+U")
+	}
+	m, _ = m.Update(cmd())
+	cur := m.(*Model)
+
+	if len(cur.activeMsgs) != 15 {
+		t.Fatalf("expected 15 messages, got %d", len(cur.activeMsgs))
+	}
+	if cur.selectedMsgIdx != 6 {
+		t.Fatalf("expected selectedMsgIdx to shift 1 -> 6 (7/15), got %d", cur.selectedMsgIdx)
+	}
+	if cur.activeMsgs[cur.selectedMsgIdx].ID != "H7" {
+		t.Fatalf("expected hovered message to remain H7, got %s", cur.activeMsgs[cur.selectedMsgIdx].ID)
+	}
+	if cur.selectedMediaIdx != 1 {
+		t.Fatalf("expected selectedMediaIdx to remain pointing at H9 (idx 1), got %d", cur.selectedMediaIdx)
+	}
+	if !strings.Contains(cur.previewStatus, "Message 7/15") {
+		t.Errorf("expected previewStatus to show updated count 'Message 7/15', got %q", cur.previewStatus)
+	}
+}
+
+func TestConfirmSaveDismissRestoresHoverStatus(t *testing.T) {
+	model := NewModel(context.Background(), &mockAdapter{})
+	model.width = 80
+	model.height = 24
+	model.view = ViewChat
+	model.activeChatID = "alice@s.whatsapp.net"
+	model.activeName = "Alice"
+	model.activeMsgs = []domain.Message{
+		{ID: "T1", ChatID: model.activeChatID, Body: "hi", Type: domain.MessageTypeText, Timestamp: time.Now()},
+		{ID: "I1", ChatID: model.activeChatID, Body: "[Image]", Type: domain.MessageTypeImage, Timestamp: time.Now()},
+	}
+	model.selectedMsgIdx = 1
+	model.previewStatus = "Message 2/2"
+
+	model.Update(mediaPreviewSuccessMsg{Path: "/tmp/img.jpg"})
+	if !model.confirmSave {
+		t.Fatalf("expected confirmSave=true")
+	}
+
+	model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	if model.confirmSave {
+		t.Fatalf("expected confirmSave=false after 'n'")
+	}
+	if model.previewStatus != "Message 2/2" {
+		t.Fatalf("expected previewStatus restored to 'Message 2/2', got %q", model.previewStatus)
+	}
+	footer := model.renderChatView()
+	last := footer[len(footer)-1]
+	if !strings.Contains(last, "Message 2/2") {
+		t.Errorf("expected footer to show 'Message 2/2', got %q", last)
+	}
+	if strings.Contains(last, "[j/k] Msg") || strings.Contains(last, "[PgUp/PgDn]") {
+		t.Errorf("expected no verbose hint dump after dismissing save prompt, got %q", last)
+	}
+}
+
+func TestAltMCyclesMediaInHoverModeAndWraps(t *testing.T) {
+	model := NewModel(context.Background(), &mockAdapter{})
+	model.width = 80
+	model.height = 24
+	model.view = ViewChat
+	model.activeChatID = "media@s.whatsapp.net"
+	model.activeName = "Media"
+	ts := time.Now()
+	model.activeMsgs = []domain.Message{
+		{ID: "T0", ChatID: model.activeChatID, Type: domain.MessageTypeText, Body: "text 0", Timestamp: ts},
+		{ID: "M1", ChatID: model.activeChatID, Type: domain.MessageTypeImage, Body: "[Image]", Timestamp: ts},
+		{ID: "T2", ChatID: model.activeChatID, Type: domain.MessageTypeText, Body: "text 2", Timestamp: ts},
+		{ID: "M3", ChatID: model.activeChatID, Type: domain.MessageTypeVideo, Body: "[Video]", Timestamp: ts},
+		{ID: "M4", ChatID: model.activeChatID, Type: domain.MessageTypeImage, Body: "[Image]", Timestamp: ts},
+	}
+	model.selectedMsgIdx = -1
+	model.selectedMediaIdx = 2 // latest media (M4)
+	altM := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}, Alt: true}
+
+	// 1st Alt+M from compose jumps to latest media (M4, idx 4)
+	model.updateChat(altM)
+	if model.selectedMsgIdx != 4 {
+		t.Fatalf("expected 1st Alt+M -> idx 4 (M4), got %d", model.selectedMsgIdx)
+	}
+	// 2nd Alt+M in hover mode jumps to previous media (M3, idx 3)
+	model.updateChat(altM)
+	if model.selectedMsgIdx != 3 {
+		t.Fatalf("expected 2nd Alt+M -> idx 3 (M3), got %d", model.selectedMsgIdx)
+	}
+	// 3rd Alt+M jumps to M1 (idx 1)
+	model.updateChat(altM)
+	if model.selectedMsgIdx != 1 {
+		t.Fatalf("expected 3rd Alt+M -> idx 1 (M1), got %d", model.selectedMsgIdx)
+	}
+	// 4th Alt+M wraps back to latest media (M4, idx 4)
+	model.updateChat(altM)
+	if model.selectedMsgIdx != 4 {
+		t.Fatalf("expected 4th Alt+M wrap -> idx 4 (M4), got %d", model.selectedMsgIdx)
+	}
+}
+
+func TestOtherChatNotificationInActiveChat(t *testing.T) {
+	model := NewModel(context.Background(), &mockAdapter{})
+	model.width = 100
+	model.height = 24
+	model.view = ViewChat
+	model.activeChatID = "alice@s.whatsapp.net"
+	model.activeName = "Alice"
+
+	// Incoming message in another chat triggers subtle header notification + tick cmd
+	m, cmd := model.Update(incomingMsg{
+		ID:         "BOB_1",
+		ChatID:     "bob@s.whatsapp.net",
+		ChatName:   "Bob",
+		Sender:     "bob@s.whatsapp.net",
+		SenderName: "Bob",
+		Timestamp:  time.Now(),
+		Type:       domain.MessageTypeText,
+		Body:       "hey are you free?",
+	})
+	cur := m.(*Model)
+	if cmd == nil {
+		t.Fatalf("expected command batch including notification clear tick")
+	}
+	header := cur.renderChatView()[0]
+	if !strings.Contains(header, "Bob: hey are you free?") {
+		t.Errorf("expected subtle notification in active chat header, got %q", header)
+	}
+
+	// Stale seq does not clear newer notification
+	cur.Update(clearOtherChatNotifMsg{seq: cur.otherChatNotifSeq + 99})
+	if cur.otherChatNotifName == "" {
+		t.Errorf("expected mismatched seq not to clear notification")
+	}
+
+	// Matching seq clears notification and restores JID
+	cur.Update(clearOtherChatNotifMsg{seq: cur.otherChatNotifSeq})
+	headerAfter := cur.renderChatView()[0]
+	if strings.Contains(headerAfter, "hey are you free?") {
+		t.Errorf("expected notification cleared after timer message, got %q", headerAfter)
+	}
+	if !strings.Contains(headerAfter, cur.activeChatID) {
+		t.Errorf("expected header to restore activeChatID %q, got %q", cur.activeChatID, headerAfter)
+	}
+
+	// Edit / revoke / reaction / self messages should not trigger notification
+	cur.handleIncomingMessage(domain.Message{
+		ID: "BOB_EDIT", ChatID: "bob@s.whatsapp.net", ChatName: "Bob",
+		Sender: "bob@s.whatsapp.net", SenderName: "Bob", IsEdit: true, Body: "edited", Timestamp: time.Now(),
+	})
+	cur.handleIncomingMessage(domain.Message{
+		ID: "BOB_SELF", ChatID: "bob@s.whatsapp.net", ChatName: "Bob",
+		Sender: "me", IsFromMe: true, Body: "mine", Timestamp: time.Now(),
+	})
+	cur.handleIncomingMessage(domain.Message{
+		ID: "BOB_REACT", ChatID: "bob@s.whatsapp.net", ChatName: "Bob",
+		Sender: "bob@s.whatsapp.net", Type: domain.MessageTypeReaction, Body: "👍", Timestamp: time.Now(),
+	})
+	if cur.otherChatNotifName != "" {
+		t.Errorf("expected edit/self/reaction not to trigger other-chat notification, got %q", cur.otherChatNotifName)
 	}
 }

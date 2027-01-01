@@ -164,6 +164,14 @@ type Model struct {
 	receiptLoading      bool
 	receiptScrollOffset int
 
+	// Subtle in-app notification for messages arriving in other chats while in ViewChat
+	otherChatNotifChatID  string
+	otherChatNotifName    string
+	otherChatNotifBody    string
+	otherChatNotifMention bool
+	otherChatNotifSeq     uint64
+	otherChatNotifTimer   uint64
+
 	// Active external preview/player process
 	activeViewerCmd *exec.Cmd
 	viewerMu        sync.Mutex
@@ -178,6 +186,10 @@ type incomingMsg domain.Message
 type statusChangeMsg domain.ConnectionStatus
 type contactsLoadedMsg []domain.Contact
 type messageSentMsg domain.Message
+
+type clearOtherChatNotifMsg struct {
+	seq uint64
+}
 
 type receiptEventMsg struct {
 	ChatID     string
@@ -918,7 +930,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	msgsDrained:
+		if m.otherChatNotifSeq != m.otherChatNotifTimer {
+			seq := m.otherChatNotifSeq
+			m.otherChatNotifTimer = seq
+			cmds = append(cmds, tea.Tick(5*time.Second, func(time.Time) tea.Msg {
+				return clearOtherChatNotifMsg{seq: seq}
+			}))
+		}
 		cmds = append(cmds, m.waitForMessages())
+
+	case clearOtherChatNotifMsg:
+		m.mu.Lock()
+		if m.otherChatNotifSeq == msg.seq {
+			m.clearOtherChatNotifLocked()
+		}
+		m.mu.Unlock()
 
 	case contactsLoadedMsg:
 		if len(msg) > 0 {
@@ -1078,8 +1104,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		m.activeMsgs = append(newOlder, m.activeMsgs...)
+		if m.selectedMsgIdx >= 0 {
+			m.selectedMsgIdx += len(newOlder)
+			m.syncSelectedMediaIdx()
+		} else {
+			mediaIndices := m.getChatMediaIndices()
+			if m.selectedMediaIdx < 0 || m.selectedMediaIdx >= len(mediaIndices) {
+				m.selectedMediaIdx = len(mediaIndices) - 1
+			} else {
+				addedMedia := 0
+				for _, nm := range newOlder {
+					if nm.IsMedia() {
+						addedMedia++
+					}
+				}
+				m.selectedMediaIdx = min(len(mediaIndices)-1, m.selectedMediaIdx+addedMedia)
+			}
+		}
 		if !msg.AutoLoad {
-			m.previewStatus = fmt.Sprintf("Loaded %d older message(s)", len(newOlder))
+			if m.selectedMsgIdx >= 0 {
+				m.previewStatus = fmt.Sprintf("Loaded %d older · Message %d/%d", len(newOlder), m.selectedMsgIdx+1, len(m.activeMsgs))
+			} else {
+				m.previewStatus = fmt.Sprintf("Loaded %d older message(s)", len(newOlder))
+			}
 		}
 		m.mu.Lock()
 		if chat, exists := m.unreadChats[msg.ChatID]; exists {
@@ -1508,12 +1555,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "esc":
 				m.confirmDocAction = false
 				m.pendingDocMsg = nil
-				m.previewStatus = ""
+				m.restoreIdleHoverStatus()
 				return m, nil
 			default:
 				m.confirmDocAction = false
 				m.pendingDocMsg = nil
-				m.previewStatus = ""
+				m.restoreIdleHoverStatus()
 			}
 		}
 
@@ -1547,12 +1594,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "n", "N", "enter", "esc":
 				m.confirmSave = false
 				m.pendingSavePath = ""
-				m.previewStatus = ""
+				m.restoreIdleHoverStatus()
 				return m, nil
 			default:
 				m.confirmSave = false
 				m.pendingSavePath = ""
-				m.previewStatus = ""
+				m.restoreIdleHoverStatus()
 			}
 		}
 
@@ -2431,6 +2478,9 @@ func (m *Model) handleIncomingMessage(msg domain.Message) {
 		}
 		m.unreadChats[msg.ChatID] = chat
 		m.maybeNotifyUnfocused(msg, isArchived)
+		if m.view == ViewChat && !isArchived && (!isMuted || msg.MentionsMe()) && !msg.IsFromMe && !msg.IsRevoke && !msg.IsEdit && msg.Type != domain.MessageTypeReaction {
+			m.setOtherChatNotifLocked(chat.ChatID, chat.Name, chat.IsGroup, msg)
+		}
 	} else {
 		alreadyPresent := false
 		for i, existing := range chat.Messages {
@@ -2451,6 +2501,9 @@ func (m *Model) handleIncomingMessage(msg domain.Message) {
 			if !msg.IsRevoke {
 				chat.UnreadCount++
 				m.maybeNotifyUnfocused(msg, isArchived)
+				if m.view == ViewChat && !isArchived && (!isMuted || msg.MentionsMe()) && !msg.IsFromMe && !msg.IsEdit && msg.Type != domain.MessageTypeReaction {
+					m.setOtherChatNotifLocked(chat.ChatID, chat.Name, chat.IsGroup, msg)
+				}
 			}
 			if msg.MentionsMe() {
 				chat.HasMention = true
@@ -2719,6 +2772,7 @@ func (m *Model) updateUnreadList(msg tea.KeyMsg) tea.Cmd {
 			}
 			m.chatScrollOffset = 0
 			m.navNewMsgCount = 0
+			m.clearOtherChatNotifLocked()
 			m.input.Reset()
 			m.input.SetHeight(1)
 			m.input.Focus()
@@ -3300,6 +3354,85 @@ func (m *Model) jumpToNextMedia() bool {
 	return true
 }
 
+func (m *Model) restoreIdleHoverStatus() {
+	if m.view == ViewChat && m.selectedMsgIdx >= 0 && m.selectedMsgIdx < len(m.activeMsgs) {
+		m.previewStatus = fmt.Sprintf("Message %d/%d", m.selectedMsgIdx+1, len(m.activeMsgs))
+	} else {
+		m.previewStatus = ""
+	}
+}
+
+func (m *Model) clearOtherChatNotifLocked() {
+	m.otherChatNotifChatID = ""
+	m.otherChatNotifName = ""
+	m.otherChatNotifBody = ""
+	m.otherChatNotifMention = false
+}
+
+func (m *Model) setOtherChatNotifLocked(chatID, chatName string, isGroup bool, msg domain.Message) {
+	name := strings.TrimSpace(chatName)
+	if name == "" {
+		name = strings.TrimSpace(msg.ChatName)
+	}
+	if name == "" {
+		name = strings.TrimSpace(msg.SenderName)
+	}
+	if name == "" {
+		name = strings.Split(chatID, "@")[0]
+	}
+	body := strings.ReplaceAll(msg.Body, "\r", " ")
+	body = strings.ReplaceAll(body, "\n", " ")
+	body = strings.Join(strings.Fields(body), " ")
+	if body == "" {
+		if msg.IsViewOnce {
+			body = "[1 time message]"
+		} else if msg.IsMedia() {
+			body = "[" + string(msg.Type) + "]"
+		} else {
+			body = "new message"
+		}
+	}
+	if (isGroup || strings.Contains(chatID, "@g.us")) && isRealChatName(msg.SenderName, msg.Sender) {
+		body = msg.SenderName + ": " + body
+	}
+	m.otherChatNotifChatID = chatID
+	m.otherChatNotifName = name
+	m.otherChatNotifBody = body
+	m.otherChatNotifMention = msg.MentionsMe()
+	m.otherChatNotifSeq++
+}
+
+func (m *Model) cycleMediaPrev() bool {
+	m.confirmDocAction = false
+	m.pendingDocMsg = nil
+	mediaIndices := m.getChatMediaIndices()
+	if len(mediaIndices) == 0 {
+		m.previewStatus = "No media found in this chat"
+		return false
+	}
+	targetMediaIdx := len(mediaIndices) - 1
+	if m.selectedMsgIdx >= 0 {
+		targetMediaIdx = -1
+		for i := len(mediaIndices) - 1; i >= 0; i-- {
+			if mediaIndices[i] < m.selectedMsgIdx {
+				targetMediaIdx = i
+				break
+			}
+		}
+		if targetMediaIdx == -1 {
+			targetMediaIdx = len(mediaIndices) - 1
+		}
+	} else if m.selectedMediaIdx >= 0 && m.selectedMediaIdx < len(mediaIndices) {
+		targetMediaIdx = m.selectedMediaIdx
+	}
+	m.selectedMediaIdx = targetMediaIdx
+	m.selectedMsgIdx = mediaIndices[m.selectedMediaIdx]
+	m.input.Blur()
+	m.scrollToMessage(m.selectedMsgIdx)
+	m.previewStatus = fmt.Sprintf("Media %d/%d (%s)", m.selectedMediaIdx+1, len(mediaIndices), m.activeMsgs[m.selectedMsgIdx].Type)
+	return true
+}
+
 func (m *Model) jumpToPrevMedia() bool {
 	m.confirmDocAction = false
 	m.pendingDocMsg = nil
@@ -3801,7 +3934,11 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 			}
 			return nil
 
-		case "alt+shift+k", "alt+K", "alt+shift+up", "alt+left", "K", "shift+up", "M", "[":
+		case "alt+m":
+			m.cycleMediaPrev()
+			return nil
+
+		case "alt+shift+k", "alt+K", "alt+shift+up", "alt+left", "alt+M", "alt+shift+m", "K", "shift+up", "M", "[":
 			m.jumpToPrevMedia()
 			return nil
 
@@ -3898,6 +4035,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 		m.multiSelectedMsgs = make(map[string]struct{})
 		m.pendingDeleteMultiMsgs = nil
 		m.mu.Lock()
+		m.clearOtherChatNotifLocked()
 		if chat, exists := m.unreadChats[m.activeChatID]; exists {
 			chat.Messages = append([]domain.Message(nil), m.activeMsgs...)
 			chat.UnreadCount = 0
@@ -3952,22 +4090,7 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 		return nil
 
 	case "alt+m":
-		if m.selectedMsgIdx < 0 {
-			mediaIndices := m.getChatMediaIndices()
-			if len(mediaIndices) == 0 {
-				m.previewStatus = "No media found in this chat"
-				return nil
-			}
-			if m.selectedMediaIdx < 0 || m.selectedMediaIdx >= len(mediaIndices) {
-				m.selectedMediaIdx = len(mediaIndices) - 1
-			}
-			m.selectedMsgIdx = mediaIndices[m.selectedMediaIdx]
-			m.input.Blur()
-			m.scrollToMessage(m.selectedMsgIdx)
-			m.previewStatus = fmt.Sprintf("Media %d/%d (%s)", m.selectedMediaIdx+1, len(mediaIndices), m.activeMsgs[m.selectedMsgIdx].Type)
-			return nil
-		}
-		m.jumpToNextMedia()
+		m.cycleMediaPrev()
 		return nil
 
 	case "alt+shift+k", "alt+K", "alt+shift+up", "alt+left", "alt+M", "alt+shift+m", "alt+[":
@@ -4276,6 +4399,7 @@ func (m *Model) updateContactPicker(msg tea.KeyMsg) tea.Cmd {
 				m.readChats = make(map[string]bool)
 			}
 			m.readChats[contact.JID] = true
+			m.clearOtherChatNotifLocked()
 			m.mu.Unlock()
 			m.chatScrollOffset = 0
 			m.navNewMsgCount = 0
@@ -4351,6 +4475,7 @@ func (m *Model) updateContactPicker(msg tea.KeyMsg) tea.Cmd {
 				m.readChats = make(map[string]bool)
 			}
 			m.readChats[targetID] = true
+			m.clearOtherChatNotifLocked()
 			m.mu.Unlock()
 			m.chatScrollOffset = 0
 			m.navNewMsgCount = 0
@@ -5381,7 +5506,32 @@ func (m *Model) renderChatView() []string {
 	leftPart := fmt.Sprintf("%s  %s", leftTitle, escBack)
 
 	rightPart := ""
-	if m.activeChatID != "" {
+	hasOtherNotif := false
+	m.mu.RLock()
+	notifName := m.otherChatNotifName
+	notifBody := m.otherChatNotifBody
+	notifMention := m.otherChatNotifMention
+	m.mu.RUnlock()
+	if notifName != "" {
+		hasOtherNotif = true
+		cleanName := m.formatEmoji(notifName)
+		cleanBody := m.formatEmoji(notifBody)
+		dot := "● "
+		dotStyle := m.styles.NoticeText
+		if notifMention {
+			dot = "@ "
+			dotStyle = m.styles.PromptText
+		}
+		rawText := cleanName
+		if cleanBody != "" {
+			rawText += ": " + cleanBody
+		}
+		maxNotifW := max(10, cw-lipgloss.Width(leftPart)-lipgloss.Width(dot)-2)
+		if rText := []rune(rawText); len(rText) > maxNotifW {
+			rawText = string(rText[:max(4, maxNotifW-1)]) + "…"
+		}
+		rightPart = dotStyle.Render(dot) + m.styles.Status.Render(rawText)
+	} else if m.activeChatID != "" {
 		rightPart = m.styles.Jid.Render(m.activeChatID)
 	}
 
@@ -5392,7 +5542,7 @@ func (m *Model) renderChatView() []string {
 	if rightPart != "" && leftW+2+rightW <= cw {
 		spaces := strings.Repeat(" ", max(1, cw-leftW-rightW))
 		headerText = leftPart + spaces + rightPart
-	} else if rightPart != "" && rightW+10 < cw {
+	} else if !hasOtherNotif && rightPart != "" && rightW+10 < cw {
 		// Truncate name so JID still fits flush to the right
 		availForName := max(3, cw-rightW-len(chatPrefix)-lipgloss.Width(presenceBadge)-lipgloss.Width(ephBadge)-len(" · [Esc] Back")-5)
 		truncName := activeTitle
@@ -5527,27 +5677,7 @@ func (m *Model) renderChatView() []string {
 	}
 
 	mediaIndices := m.getChatMediaIndices()
-	var dynamicHelp string
-
-	if m.selectedMsgIdx >= 0 {
-		if len(m.multiSelectedMsgs) > 0 {
-			dynamicHelp = fmt.Sprintf("[%d selected] [Space] Toggle · [y] Copy · [d/D] Delete · [s] Save · [Esc] Clear", len(m.multiSelectedMsgs))
-		} else if m.selectedMsgIdx < len(m.activeMsgs) && m.activeMsgs[m.selectedMsgIdx].IsMedia() {
-			dynamicHelp = "[j/k] Msg · [i] Info · [Space] Select · [p] Preview · [w] Open with · [r] Reply · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input"
-		} else {
-			dynamicHelp = "[j/k] Msg · [i] Info · [Space] Select · [r] Reply · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input"
-		}
-	} else if m.editTargetMsg != nil {
-		dynamicHelp = "[Enter] Save Edit · [Esc] Cancel Edit"
-	} else {
-		mediaHelp := ""
-		if len(mediaIndices) > 1 {
-			mediaHelp = fmt.Sprintf("[Alt+P] Preview (%d/%d) · [Alt+M] Media", m.selectedMediaIdx+1, len(mediaIndices))
-		} else if len(mediaIndices) == 1 {
-			mediaHelp = "[Alt+P] Preview Media"
-		}
-		dynamicHelp = mediaHelp
-	}
+	dynamicHelp := m.chatDynamicHelp(mediaIndices)
 
 	m.input.SetWidth(max(20, cw-6))
 	inputLines := strings.Split(m.input.View(), "\n")
@@ -5556,9 +5686,9 @@ func (m *Model) renderChatView() []string {
 	previewFooterLines := func(scrollExtra string) []string {
 		help := dynamicHelp
 		if help != "" && scrollExtra != "" {
-			help = help + " " + scrollExtra
+			help = help + " · " + scrollExtra
 		} else if help == "" && scrollExtra != "" {
-			help = strings.TrimPrefix(scrollExtra, " · ")
+			help = scrollExtra
 		}
 		return m.buildFooterLines(cw, help, true)
 	}
@@ -5566,7 +5696,7 @@ func (m *Model) renderChatView() []string {
 	// Pass 1: estimate with current scroll state so availH accounts for wrapped footer lines.
 	initialScrollInfo := ""
 	if m.chatScrollOffset > 0 {
-		initialScrollInfo = fmt.Sprintf(" · [PgUp/PgDn] (%d lines up)", m.chatScrollOffset)
+		initialScrollInfo = fmt.Sprintf("↑ %d lines", m.chatScrollOffset)
 	}
 	footerLines := previewFooterLines(initialScrollInfo)
 	extraFooterH := max(0, len(footerLines)-1)
@@ -5583,7 +5713,7 @@ func (m *Model) renderChatView() []string {
 
 	scrollInfo := ""
 	if m.chatScrollOffset > 0 {
-		scrollInfo = fmt.Sprintf(" · [PgUp/PgDn] (%d lines up)", m.chatScrollOffset)
+		scrollInfo = fmt.Sprintf("↑ %d lines", m.chatScrollOffset)
 	}
 	if scrollInfo != initialScrollInfo {
 		footerLines = previewFooterLines(scrollInfo)
@@ -5610,6 +5740,53 @@ func (m *Model) renderChatView() []string {
 	lines = append(lines, footerLines...)
 
 	return lines
+}
+
+func (m *Model) chatDynamicHelp(mediaIndices []int) string {
+	if m.selectedMsgIdx >= 0 {
+		if len(m.multiSelectedMsgs) > 0 {
+			return fmt.Sprintf("%d sel · [y] Copy · [s] Save · [d/D] Del · [Esc] Clear", len(m.multiSelectedMsgs))
+		}
+		if m.selectedMsgIdx >= len(m.activeMsgs) {
+			return ""
+		}
+		target := m.activeMsgs[m.selectedMsgIdx]
+		isGroup := strings.Contains(m.activeChatID, "@g.us")
+		var parts []string
+		if target.IsMedia() {
+			parts = append(parts, "[p] Preview", "[w] Open", "[s] Save", "[r] Reply")
+		} else if target.IsRevoke {
+			parts = append(parts, "[r] Reply")
+		} else {
+			parts = append(parts, "[r] Reply")
+			if target.IsFromMe && target.Body != "" {
+				parts = append(parts, "[e] Edit")
+			}
+			parts = append(parts, "[y] Copy")
+			if len(extractLinks(target.Body)) > 0 {
+				parts = append(parts, "[l] Link")
+			}
+		}
+		if target.IsFromMe {
+			parts = append(parts, "[i] Info")
+		}
+		if !target.IsRevoke && (target.IsFromMe || isGroup) {
+			parts = append(parts, "[d/D] Del")
+		} else {
+			parts = append(parts, "[d] Del")
+		}
+		return strings.Join(parts, " · ")
+	}
+	if m.editTargetMsg != nil {
+		return "[Enter] Save · [Esc] Cancel"
+	}
+	if len(mediaIndices) > 1 {
+		return fmt.Sprintf("[Alt+P] Preview · [Alt+M] Media (%d/%d)", m.selectedMediaIdx+1, len(mediaIndices))
+	}
+	if len(mediaIndices) == 1 {
+		return "[Alt+P] Preview Media"
+	}
+	return ""
 }
 
 func (m *Model) renderReceiptModal(cw int, maxH int) []string {
