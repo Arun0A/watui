@@ -1527,12 +1527,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "esc":
 				m.confirmDocAction = false
 				m.pendingDocMsg = nil
-				m.previewStatus = ""
+				m.restoreIdleHoverStatus()
 				return m, nil
 			default:
 				m.confirmDocAction = false
 				m.pendingDocMsg = nil
-				m.previewStatus = ""
+				m.restoreIdleHoverStatus()
 			}
 		}
 
@@ -1566,12 +1566,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "n", "N", "enter", "esc":
 				m.confirmSave = false
 				m.pendingSavePath = ""
-				m.previewStatus = ""
+				m.restoreIdleHoverStatus()
 				return m, nil
 			default:
 				m.confirmSave = false
 				m.pendingSavePath = ""
-				m.previewStatus = ""
+				m.restoreIdleHoverStatus()
 			}
 		}
 
@@ -3345,6 +3345,14 @@ func (m *Model) cycleMediaPrev() bool {
 	m.scrollToMessage(m.selectedMsgIdx)
 	m.previewStatus = fmt.Sprintf("Media %d/%d (%s)", m.selectedMediaIdx+1, len(mediaIndices), m.activeMsgs[m.selectedMsgIdx].Type)
 	return true
+}
+
+func (m *Model) restoreIdleHoverStatus() {
+	if m.view == ViewChat && m.selectedMsgIdx >= 0 && m.selectedMsgIdx < len(m.activeMsgs) {
+		m.previewStatus = fmt.Sprintf("Message %d/%d", m.selectedMsgIdx+1, len(m.activeMsgs))
+	} else {
+		m.previewStatus = ""
+	}
 }
 
 func (m *Model) jumpToPrevMedia() bool {
@@ -5791,31 +5799,7 @@ func (m *Model) renderChatView() []string {
 	}
 
 	mediaIndices := m.getChatMediaIndices()
-	var dynamicHelp string
-
-	if m.selectedMsgIdx >= 0 {
-		replyHint := "[r] Reply"
-		if strings.Contains(m.activeChatID, "@g.us") {
-			replyHint = "[r] Reply · [Alt+R] Priv reply"
-		}
-		if len(m.multiSelectedMsgs) > 0 {
-			dynamicHelp = fmt.Sprintf("[%d selected] [Space] Toggle · [y] Copy · [d/D] Delete · [s] Save · [Esc] Clear", len(m.multiSelectedMsgs))
-		} else if m.selectedMsgIdx < len(m.activeMsgs) && m.activeMsgs[m.selectedMsgIdx].IsMedia() {
-			dynamicHelp = fmt.Sprintf("[j/k] Msg · [i] Info · [Space] Select · [p] Preview · [w] Open with · %s · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input", replyHint)
-		} else {
-			dynamicHelp = fmt.Sprintf("[j/k] Msg · [i] Info · [Space] Select · %s · [e] Edit · [y] Copy · [d/D] Del · [Esc] Input", replyHint)
-		}
-	} else if m.editTargetMsg != nil {
-		dynamicHelp = "[Enter] Save Edit · [Esc] Cancel Edit"
-	} else {
-		mediaHelp := ""
-		if len(mediaIndices) > 1 {
-			mediaHelp = fmt.Sprintf("[Alt+P] Preview (%d/%d) · [Alt+M] Media", m.selectedMediaIdx+1, len(mediaIndices))
-		} else if len(mediaIndices) == 1 {
-			mediaHelp = "[Alt+P] Preview Media"
-		}
-		dynamicHelp = mediaHelp
-	}
+	dynamicHelp := m.chatDynamicHelp(mediaIndices)
 
 	m.input.SetWidth(max(20, cw-6))
 	inputLines := strings.Split(m.input.View(), "\n")
@@ -5824,9 +5808,9 @@ func (m *Model) renderChatView() []string {
 	previewFooterLines := func(scrollExtra string) []string {
 		help := dynamicHelp
 		if help != "" && scrollExtra != "" {
-			help = help + " " + scrollExtra
+			help = help + " · " + scrollExtra
 		} else if help == "" && scrollExtra != "" {
-			help = strings.TrimPrefix(scrollExtra, " · ")
+			help = scrollExtra
 		}
 		return m.buildFooterLines(cw, help, true)
 	}
@@ -5834,7 +5818,7 @@ func (m *Model) renderChatView() []string {
 	// Pass 1: estimate with current scroll state so availH accounts for wrapped footer lines.
 	initialScrollInfo := ""
 	if m.chatScrollOffset > 0 {
-		initialScrollInfo = fmt.Sprintf(" · [PgUp/PgDn] (%d lines up)", m.chatScrollOffset)
+		initialScrollInfo = fmt.Sprintf("↑%d", m.chatScrollOffset)
 	}
 	footerLines := previewFooterLines(initialScrollInfo)
 	extraFooterH := max(0, len(footerLines)-1)
@@ -5851,7 +5835,7 @@ func (m *Model) renderChatView() []string {
 
 	scrollInfo := ""
 	if m.chatScrollOffset > 0 {
-		scrollInfo = fmt.Sprintf(" · [PgUp/PgDn] (%d lines up)", m.chatScrollOffset)
+		scrollInfo = fmt.Sprintf("↑%d", m.chatScrollOffset)
 	}
 	if scrollInfo != initialScrollInfo {
 		footerLines = previewFooterLines(scrollInfo)
@@ -5878,6 +5862,62 @@ func (m *Model) renderChatView() []string {
 	lines = append(lines, footerLines...)
 
 	return lines
+}
+
+func (m *Model) chatDynamicHelp(mediaIndices []int) string {
+	if m.selectedMsgIdx >= 0 {
+		if len(m.multiSelectedMsgs) > 0 {
+			return fmt.Sprintf("%d sel · [y] Copy · [s] Save · [d/D] Del · [Esc] Clear", len(m.multiSelectedMsgs))
+		}
+		if m.selectedMsgIdx >= len(m.activeMsgs) {
+			return ""
+		}
+		target := m.activeMsgs[m.selectedMsgIdx]
+		isGroup := strings.Contains(m.activeChatID, "@g.us")
+		var parts []string
+		if target.IsMedia() {
+			parts = append(parts, "[p] Preview", "[w] Open", "[s] Save", "[r] Reply")
+		} else if target.IsRevoke {
+			parts = append(parts, "[r] Reply")
+		} else {
+			parts = append(parts, "[r] Reply")
+			if target.IsFromMe && target.Body != "" {
+				parts = append(parts, "[e] Edit")
+			}
+			parts = append(parts, "[y] Copy")
+			if len(extractLinks(target.Body)) > 0 {
+				parts = append(parts, "[l] Link")
+			}
+		}
+		if isGroup && !target.IsFromMe {
+			// Insert private reply hint right after [r] Reply
+			for idx, p := range parts {
+				if p == "[r] Reply" {
+					parts = append(parts[:idx+1], append([]string{"[Alt+R] Priv reply"}, parts[idx+1:]...)...)
+					break
+				}
+			}
+		}
+		if target.IsFromMe {
+			parts = append(parts, "[i] Info")
+		}
+		if !target.IsRevoke && (target.IsFromMe || isGroup) {
+			parts = append(parts, "[d/D] Del")
+		} else {
+			parts = append(parts, "[d] Del")
+		}
+		return strings.Join(parts, " · ")
+	}
+	if m.editTargetMsg != nil {
+		return "[Enter] Save · [Esc] Cancel"
+	}
+	if len(mediaIndices) > 1 {
+		return fmt.Sprintf("[Alt+P] Preview · [Alt+M] Media (%d/%d)", m.selectedMediaIdx+1, len(mediaIndices))
+	}
+	if len(mediaIndices) == 1 {
+		return "[Alt+P] Preview Media"
+	}
+	return ""
 }
 
 func (m *Model) renderReceiptModal(cw int, maxH int) []string {
@@ -6486,6 +6526,24 @@ func (m *Model) buildFooterLines(cw int, help string, includeNewMsg bool) []stri
 	if help != "" && hasNotice {
 		if len(noticeLines) == 1 && (cw <= 0 || lipgloss.Width(help)+3+lipgloss.Width(singleNotice) <= cw) {
 			return []string{m.styles.Help.Render(help) + " · " + singleNotice}
+		}
+		isHoverNavStatus := includeNewMsg && m.selectedMsgIdx >= 0 &&
+			!m.promptGlobalMute && !m.promptOpenWith && !m.confirmDocAction && !m.confirmSave && !m.confirmDelete &&
+			(strings.HasPrefix(m.previewStatus, "Message ") || strings.HasPrefix(m.previewStatus, "Media "))
+		if isHoverNavStatus && len(noticeLines) == 1 {
+			if idx := strings.LastIndex(help, " · ↑"); idx != -1 {
+				trimmedHelp := help[:idx]
+				if cw <= 0 || lipgloss.Width(trimmedHelp)+3+lipgloss.Width(singleNotice) <= cw {
+					return []string{m.styles.Help.Render(trimmedHelp) + " · " + singleNotice}
+				}
+			}
+			wrapped := wrapHelpParts(help, cw)
+			out := make([]string, 0, len(wrapped)+1)
+			for _, wl := range wrapped {
+				out = append(out, m.styles.Help.Render(wl))
+			}
+			out = append(out, singleNotice)
+			return out
 		}
 		return noticeLines
 	} else if help != "" {

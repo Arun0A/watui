@@ -6926,8 +6926,11 @@ func TestChatHoverHintsWrapWithinContentWidth(t *testing.T) {
 	cw := model.contentWidth()
 	joined := strings.Join(lines, "\n")
 
-	if !strings.Contains(joined, "[w] Open with") || !strings.Contains(joined, "[Esc] Input") {
-		t.Errorf("expected full hover hints including '[w] Open with' and '[Esc] Input', got:\n%s", joined)
+	if !strings.Contains(joined, "[p] Preview") || !strings.Contains(joined, "[w] Open") || !strings.Contains(joined, "[s] Save") {
+		t.Errorf("expected contextual media hover hints, got:\n%s", joined)
+	}
+	if strings.Contains(joined, "[e] Edit") || strings.Contains(joined, "[i] Info") || strings.Contains(joined, "[j/k] Msg") || strings.Contains(joined, "[Space] Select") {
+		t.Errorf("expected irrelevant/verbose hover hints omitted for received media, got:\n%s", joined)
 	}
 	for i, l := range lines {
 		if w := lipgloss.Width(l); w > cw {
@@ -6935,12 +6938,34 @@ func TestChatHoverHintsWrapWithinContentWidth(t *testing.T) {
 		}
 	}
 
-	// Plain text hover should omit media-only preview/open-with hints
+	// Plain text hover should omit media-only preview/open hints and include copy/reply
 	model.activeMsgs[0].Type = domain.MessageTypeText
 	model.activeMsgs[0].Body = "plain text"
 	textHoverJoined := strings.Join(model.renderChatView(), "\n")
-	if strings.Contains(textHoverJoined, "[w] Open with") || strings.Contains(textHoverJoined, "[p] Preview") {
+	if strings.Contains(textHoverJoined, "[w] Open") || strings.Contains(textHoverJoined, "[p] Preview") {
 		t.Errorf("expected media hover hints omitted for plain text, got:\n%s", textHoverJoined)
+	}
+	if !strings.Contains(textHoverJoined, "[r] Reply") || !strings.Contains(textHoverJoined, "[y] Copy") || strings.Contains(textHoverJoined, "[l] Link") {
+		t.Errorf("expected contextual text hover hints without link hint, got:\n%s", textHoverJoined)
+	}
+
+	// Group received message shows [Alt+R] Priv reply; sent message omits [Alt+R] and shows [e] Edit, [l] Link, [i] Info, [d/D] Del
+	model.activeChatID = "group@g.us"
+	groupRecvJoined := strings.Join(model.renderChatView(), "\n")
+	if !strings.Contains(groupRecvJoined, "[Alt+R] Priv reply") {
+		t.Errorf("expected [Alt+R] Priv reply for received group message, got:\n%s", groupRecvJoined)
+	}
+
+	model.activeMsgs[0].IsFromMe = true
+	model.activeMsgs[0].Body = "check https://example.com"
+	sentLinkJoined := strings.Join(model.renderChatView(), "\n")
+	if strings.Contains(sentLinkJoined, "[Alt+R] Priv reply") {
+		t.Errorf("expected [Alt+R] Priv reply omitted on own sent message, got:\n%s", sentLinkJoined)
+	}
+	for _, want := range []string{"[e] Edit", "[l] Link", "[i] Info", "[d/D] Del"} {
+		if !strings.Contains(sentLinkJoined, want) {
+			t.Errorf("expected %q for sent message with link, got:\n%s", want, sentLinkJoined)
+		}
 	}
 }
 
@@ -7299,7 +7324,7 @@ func TestShowHintsToggle(t *testing.T) {
 		m.selectedMsgIdx = 0
 		m.replyToMsg = &m.activeMsgs[0]
 		chatView := strings.Join(m.renderChatView(), "\n")
-		for _, want := range []string{"[Esc] Back", "(Esc to cancel)", "[j/k] Msg", "[r] Reply"} {
+		for _, want := range []string{"[Esc] Back", "(Esc to cancel)", "[p] Preview", "[r] Reply"} {
 			if !strings.Contains(chatView, want) {
 				t.Errorf("expected hint %q when hints enabled, got:\n%s", want, chatView)
 			}
@@ -7328,7 +7353,7 @@ func TestShowHintsToggle(t *testing.T) {
 	mOff.selectedMsgIdx = 0
 	mOff.chatScrollOffset = 2
 	chatOff := strings.Join(mOff.renderChatView(), "\n")
-	for _, forbidden := range []string{"[Esc] Back", "(Esc to cancel)", "[j/k] Msg", "[r] Reply", "[PgUp/PgDn]", "[Alt+P]"} {
+	for _, forbidden := range []string{"[Esc] Back", "(Esc to cancel)", "[p] Preview", "[r] Reply", "↑2", "[Alt+P]"} {
 		if strings.Contains(chatOff, forbidden) {
 			t.Errorf("expected hint %q hidden in chat view when show_hints=false, got:\n%s", forbidden, chatOff)
 		}
@@ -7358,5 +7383,82 @@ func TestShowHintsToggle(t *testing.T) {
 	emojiOff := strings.Join(mOff.renderEmojiPickerView(), "\n")
 	if strings.Contains(emojiOff, "Esc to cancel") || strings.Contains(emojiOff, "Ctrl+N/P") {
 		t.Errorf("expected emoji picker hints hidden when show_hints=false, got:\n%s", emojiOff)
+	}
+}
+
+func TestConfirmSaveDismissRestoresHoverStatus(t *testing.T) {
+	model := NewModel(context.Background(), &mockAdapter{})
+	model.width = 80
+	model.height = 24
+	model.view = ViewChat
+	model.activeChatID = "alice@s.whatsapp.net"
+	model.activeName = "Alice"
+	model.activeMsgs = []domain.Message{
+		{ID: "T1", ChatID: model.activeChatID, Body: "hi", Type: domain.MessageTypeText, Timestamp: time.Now()},
+		{ID: "I1", ChatID: model.activeChatID, Body: "[Image]", Type: domain.MessageTypeImage, Timestamp: time.Now()},
+	}
+	model.selectedMsgIdx = 1
+	model.previewStatus = "Message 2/2"
+
+	model.Update(mediaPreviewSuccessMsg{Path: "/tmp/img.jpg"})
+	if !model.confirmSave {
+		t.Fatalf("expected confirmSave=true")
+	}
+
+	model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	if model.confirmSave {
+		t.Fatalf("expected confirmSave=false after 'n'")
+	}
+	if model.previewStatus != "Message 2/2" {
+		t.Fatalf("expected previewStatus restored to 'Message 2/2', got %q", model.previewStatus)
+	}
+	footer := model.renderChatView()
+	last := footer[len(footer)-1]
+	if !strings.Contains(last, "Message 2/2") {
+		t.Errorf("expected footer to show 'Message 2/2', got %q", last)
+	}
+	if strings.Contains(last, "[j/k] Msg") || strings.Contains(last, "[PgUp/PgDn]") {
+		t.Errorf("expected no verbose hint dump after dismissing save prompt, got %q", last)
+	}
+}
+
+func TestSentMessageHoverHintsPersistWhenScrolledUp(t *testing.T) {
+	model := NewModel(context.Background(), &mockAdapter{})
+	model.width = 80
+	model.height = 24
+	model.view = ViewChat
+	model.activeChatID = "alice@s.whatsapp.net"
+	model.activeName = "Alice"
+	ts := time.Now()
+	for i := 0; i < 30; i++ {
+		model.activeMsgs = append(model.activeMsgs, domain.Message{
+			ID:        fmt.Sprintf("M%d", i),
+			ChatID:    model.activeChatID,
+			Sender:    "me",
+			IsFromMe:  true,
+			Timestamp: ts,
+			Type:      domain.MessageTypeText,
+			Body:      fmt.Sprintf("My sent message %d with link https://example.com", i),
+		})
+	}
+	model.selectedMsgIdx = 12
+	model.chatScrollOffset = 20
+	model.previewStatus = "Message 13/30"
+
+	lines := model.renderChatView()
+	if len(lines) > model.maxCanvasHeight() {
+		t.Fatalf("expected rendered lines (%d) <= maxCanvasHeight (%d)", len(lines), model.maxCanvasHeight())
+	}
+	joined := strings.Join(lines[len(lines)-3:], "\n")
+	for _, want := range []string{"[r] Reply", "[e] Edit", "[y] Copy", "[l] Link", "[i] Info", "[d/D] Del", "Message 13/30"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected %q to stay visible when hovering scrolled-up sent message, got:\n%s", want, joined)
+		}
+	}
+	cw := model.contentWidth()
+	for i, l := range lines {
+		if w := lipgloss.Width(l); w > cw {
+			t.Errorf("line %d exceeds contentWidth (%d > %d): %q", i, w, cw, l)
+		}
 	}
 }
