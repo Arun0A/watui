@@ -164,13 +164,10 @@ type Model struct {
 	receiptLoading      bool
 	receiptScrollOffset int
 
-	// Subtle in-app notification for messages arriving in other chats while in ViewChat
-	otherChatNotifChatID  string
-	otherChatNotifName    string
-	otherChatNotifBody    string
-	otherChatNotifMention bool
-	otherChatNotifSeq     uint64
-	otherChatNotifTimer   uint64
+	// Subtle in-app notifications for messages arriving in other chats while in ViewChat
+	otherChatNotifs     []otherChatNotif // ordered oldest -> newest (last element is shown)
+	otherChatNotifSeq   uint64
+	otherChatNotifTimer uint64
 
 	// Active external preview/player process
 	activeViewerCmd *exec.Cmd
@@ -186,6 +183,15 @@ type incomingMsg domain.Message
 type statusChangeMsg domain.ConnectionStatus
 type contactsLoadedMsg []domain.Contact
 type messageSentMsg domain.Message
+
+type otherChatNotif struct {
+	ChatID    string
+	Name      string
+	Body      string
+	Count     int
+	Mention   bool
+	ExpiresAt time.Time // zero means persistent until manually dismissed
+}
 
 type clearOtherChatNotifMsg struct {
 	seq uint64
@@ -930,21 +936,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	msgsDrained:
-		if m.otherChatNotifSeq != m.otherChatNotifTimer {
-			seq := m.otherChatNotifSeq
-			m.otherChatNotifTimer = seq
-			cmds = append(cmds, tea.Tick(5*time.Second, func(time.Time) tea.Msg {
-				return clearOtherChatNotifMsg{seq: seq}
-			}))
+		if tickCmd := m.scheduleOtherChatNotifTick(); tickCmd != nil {
+			cmds = append(cmds, tickCmd)
 		}
 		cmds = append(cmds, m.waitForMessages())
 
 	case clearOtherChatNotifMsg:
 		m.mu.Lock()
+		changed := false
 		if m.otherChatNotifSeq == msg.seq {
-			m.clearOtherChatNotifLocked()
+			changed = m.pruneExpiredOtherChatNotifsLocked(time.Now())
+			if changed {
+				m.otherChatNotifSeq++
+			}
 		}
 		m.mu.Unlock()
+		if changed {
+			if tickCmd := m.scheduleOtherChatNotifTick(); tickCmd != nil {
+				cmds = append(cmds, tickCmd)
+			}
+		}
 
 	case contactsLoadedMsg:
 		if len(msg) > 0 {
@@ -3363,13 +3374,71 @@ func (m *Model) restoreIdleHoverStatus() {
 }
 
 func (m *Model) clearOtherChatNotifLocked() {
-	m.otherChatNotifChatID = ""
-	m.otherChatNotifName = ""
-	m.otherChatNotifBody = ""
-	m.otherChatNotifMention = false
+	if len(m.otherChatNotifs) == 0 {
+		return
+	}
+	m.otherChatNotifs = nil
+	m.otherChatNotifSeq++
+}
+
+func (m *Model) pruneExpiredOtherChatNotifsLocked(now time.Time) bool {
+	if len(m.otherChatNotifs) == 0 {
+		return false
+	}
+	kept := m.otherChatNotifs[:0]
+	removed := false
+	for _, n := range m.otherChatNotifs {
+		if !n.ExpiresAt.IsZero() && !n.ExpiresAt.After(now) {
+			removed = true
+			continue
+		}
+		kept = append(kept, n)
+	}
+	if !removed {
+		return false
+	}
+	if len(kept) == 0 {
+		m.otherChatNotifs = nil
+	} else {
+		m.otherChatNotifs = kept
+	}
+	return true
+}
+
+func (m *Model) scheduleOtherChatNotifTick() tea.Cmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.otherChatNotifSeq == m.otherChatNotifTimer {
+		return nil
+	}
+	var earliest time.Time
+	for _, n := range m.otherChatNotifs {
+		if n.ExpiresAt.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || n.ExpiresAt.Before(earliest) {
+			earliest = n.ExpiresAt
+		}
+	}
+	if earliest.IsZero() {
+		m.otherChatNotifTimer = m.otherChatNotifSeq
+		return nil
+	}
+	seq := m.otherChatNotifSeq
+	m.otherChatNotifTimer = seq
+	wait := time.Until(earliest)
+	if wait < 10*time.Millisecond {
+		wait = 10 * time.Millisecond
+	}
+	return tea.Tick(wait, func(time.Time) tea.Msg {
+		return clearOtherChatNotifMsg{seq: seq}
+	})
 }
 
 func (m *Model) setOtherChatNotifLocked(chatID, chatName string, isGroup bool, msg domain.Message) {
+	now := time.Now()
+	m.pruneExpiredOtherChatNotifsLocked(now)
+
 	name := strings.TrimSpace(chatName)
 	if name == "" {
 		name = strings.TrimSpace(msg.ChatName)
@@ -3395,10 +3464,30 @@ func (m *Model) setOtherChatNotifLocked(chatID, chatName string, isGroup bool, m
 	if (isGroup || strings.Contains(chatID, "@g.us")) && isRealChatName(msg.SenderName, msg.Sender) {
 		body = msg.SenderName + ": " + body
 	}
-	m.otherChatNotifChatID = chatID
-	m.otherChatNotifName = name
-	m.otherChatNotifBody = body
-	m.otherChatNotifMention = msg.MentionsMe()
+
+	var expiresAt time.Time
+	if secs := m.cfg.GetInAppDismissSeconds(); secs > 0 {
+		expiresAt = now.Add(time.Duration(secs) * time.Second)
+	}
+
+	count := 1
+	mention := msg.MentionsMe()
+	for i, existing := range m.otherChatNotifs {
+		if existing.ChatID == chatID {
+			count = existing.Count + 1
+			mention = mention || existing.Mention
+			m.otherChatNotifs = append(m.otherChatNotifs[:i], m.otherChatNotifs[i+1:]...)
+			break
+		}
+	}
+	m.otherChatNotifs = append(m.otherChatNotifs, otherChatNotif{
+		ChatID:    chatID,
+		Name:      name,
+		Body:      body,
+		Count:     count,
+		Mention:   mention,
+		ExpiresAt: expiresAt,
+	})
 	m.otherChatNotifSeq++
 }
 
@@ -3938,6 +4027,12 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 			m.cycleMediaPrev()
 			return nil
 
+		case "z", "alt+z":
+			m.mu.Lock()
+			m.clearOtherChatNotifLocked()
+			m.mu.Unlock()
+			return nil
+
 		case "alt+shift+k", "alt+K", "alt+shift+up", "alt+left", "alt+M", "alt+shift+m", "K", "shift+up", "M", "[":
 			m.jumpToPrevMedia()
 			return nil
@@ -4091,6 +4186,12 @@ func (m *Model) updateChat(msg tea.KeyMsg) tea.Cmd {
 
 	case "alt+m":
 		m.cycleMediaPrev()
+		return nil
+
+	case "alt+z":
+		m.mu.Lock()
+		m.clearOtherChatNotifLocked()
+		m.mu.Unlock()
 		return nil
 
 	case "alt+shift+k", "alt+K", "alt+shift+up", "alt+left", "alt+M", "alt+shift+m", "alt+[":
@@ -5507,30 +5608,52 @@ func (m *Model) renderChatView() []string {
 
 	rightPart := ""
 	hasOtherNotif := false
+	now := time.Now()
 	m.mu.RLock()
-	notifName := m.otherChatNotifName
-	notifBody := m.otherChatNotifBody
-	notifMention := m.otherChatNotifMention
+	var activeNotifs []otherChatNotif
+	anyMention := false
+	for _, n := range m.otherChatNotifs {
+		if !n.ExpiresAt.IsZero() && !n.ExpiresAt.After(now) {
+			continue
+		}
+		activeNotifs = append(activeNotifs, n)
+		if n.Mention {
+			anyMention = true
+		}
+	}
 	m.mu.RUnlock()
-	if notifName != "" {
+	if len(activeNotifs) > 0 {
 		hasOtherNotif = true
-		cleanName := m.formatEmoji(notifName)
-		cleanBody := m.formatEmoji(notifBody)
+		latest := activeNotifs[len(activeNotifs)-1]
+		otherCount := len(activeNotifs) - 1
+		cleanName := m.formatEmoji(latest.Name)
+		cleanBody := m.formatEmoji(latest.Body)
 		dot := "● "
 		dotStyle := m.styles.NoticeText
-		if notifMention {
+		if anyMention {
 			dot = "@ "
 			dotStyle = m.styles.PromptText
 		}
-		rawText := cleanName
+		label := cleanName
+		if latest.Count > 1 {
+			label = fmt.Sprintf("%s (%d)", cleanName, latest.Count)
+		}
+		suffix := ""
+		if otherCount > 0 {
+			suffix = fmt.Sprintf(" (+%d)", otherCount)
+		}
+		rawText := label
 		if cleanBody != "" {
 			rawText += ": " + cleanBody
 		}
-		maxNotifW := max(10, cw-lipgloss.Width(leftPart)-lipgloss.Width(dot)-2)
+		maxNotifW := max(10, cw-lipgloss.Width(leftPart)-lipgloss.Width(dot)-lipgloss.Width(suffix)-2)
 		if rText := []rune(rawText); len(rText) > maxNotifW {
 			rawText = string(rText[:max(4, maxNotifW-1)]) + "…"
 		}
 		rightPart = dotStyle.Render(dot) + m.styles.Status.Render(rawText)
+		if suffix != "" {
+			rightPart += m.styles.PromptText.Render(suffix)
+		}
 	} else if m.activeChatID != "" {
 		rightPart = m.styles.Jid.Render(m.activeChatID)
 	}
@@ -5696,7 +5819,7 @@ func (m *Model) renderChatView() []string {
 	// Pass 1: estimate with current scroll state so availH accounts for wrapped footer lines.
 	initialScrollInfo := ""
 	if m.chatScrollOffset > 0 {
-		initialScrollInfo = fmt.Sprintf("↑ %d lines", m.chatScrollOffset)
+		initialScrollInfo = fmt.Sprintf("↑%d", m.chatScrollOffset)
 	}
 	footerLines := previewFooterLines(initialScrollInfo)
 	extraFooterH := max(0, len(footerLines)-1)
@@ -5713,7 +5836,7 @@ func (m *Model) renderChatView() []string {
 
 	scrollInfo := ""
 	if m.chatScrollOffset > 0 {
-		scrollInfo = fmt.Sprintf("↑ %d lines", m.chatScrollOffset)
+		scrollInfo = fmt.Sprintf("↑%d", m.chatScrollOffset)
 	}
 	if scrollInfo != initialScrollInfo {
 		footerLines = previewFooterLines(scrollInfo)
@@ -6383,6 +6506,24 @@ func (m *Model) buildFooterLines(cw int, help string, includeNewMsg bool) []stri
 	if help != "" && hasNotice {
 		if len(noticeLines) == 1 && (cw <= 0 || lipgloss.Width(help)+3+lipgloss.Width(singleNotice) <= cw) {
 			return []string{m.styles.Help.Render(help) + " · " + singleNotice}
+		}
+		isHoverNavStatus := includeNewMsg && m.selectedMsgIdx >= 0 &&
+			!m.promptGlobalMute && !m.promptOpenWith && !m.confirmDocAction && !m.confirmSave && !m.confirmDelete &&
+			(strings.HasPrefix(m.previewStatus, "Message ") || strings.HasPrefix(m.previewStatus, "Media "))
+		if isHoverNavStatus && len(noticeLines) == 1 {
+			if idx := strings.LastIndex(help, " · ↑"); idx != -1 {
+				trimmedHelp := help[:idx]
+				if cw <= 0 || lipgloss.Width(trimmedHelp)+3+lipgloss.Width(singleNotice) <= cw {
+					return []string{m.styles.Help.Render(trimmedHelp) + " · " + singleNotice}
+				}
+			}
+			wrapped := wrapHelpParts(help, cw)
+			out := make([]string, 0, len(wrapped)+1)
+			for _, wl := range wrapped {
+				out = append(out, m.styles.Help.Render(wl))
+			}
+			out = append(out, singleNotice)
+			return out
 		}
 		return noticeLines
 	} else if help != "" {

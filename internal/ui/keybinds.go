@@ -66,6 +66,7 @@ var allKeybindGroups = []keybindGroup{
 			{key: "Alt+J / Alt+K", desc: "Enter message navigation / hover mode"},
 			{key: "Alt+M", desc: "Cycle through older media messages (wraps around)"},
 			{key: "Alt+Shift+J / K", desc: "Jump to next / previous media message"},
+			{key: "Alt+Z", desc: "Dismiss in-app notification(s) from other chats"},
 		},
 	},
 	{
@@ -92,6 +93,7 @@ var allKeybindGroups = []keybindGroup{
 			{key: "PgUp / Ctrl+Y", desc: "Scroll chat history up 5 lines"},
 			{key: "PgDn / Ctrl+D / Ctrl+E", desc: "Scroll chat history down 5 lines"},
 			{key: "Ctrl+U", desc: "Fetch 5 older messages from history"},
+			{key: "z / Alt+Z", desc: "Dismiss in-app notification(s) from other chats"},
 			{key: "Esc", desc: "Clear selection (or return focus to input box)"},
 		},
 	},

@@ -61,6 +61,7 @@ type NotificationConfig struct {
 	SoundPath           string `json:"sound_path" yaml:"sound_path"`
 	OnlyOnMention       bool   `json:"only_on_mention" yaml:"only_on_mention"`
 	NotifyWhenUnfocused bool   `json:"notify_when_unfocused" yaml:"notify_when_unfocused"`
+	InAppDismissSeconds *int   `json:"in_app_dismiss_seconds" yaml:"in_app_dismiss_seconds"`
 }
 
 // HistoryConfig controls local message history caching and cyclic retention.
@@ -253,7 +254,26 @@ func (c *Config) GetNotificationConfig() NotificationConfig {
 	if !n.NotifyWhenUnfocused && c.Notification.NotifyWhenUnfocused {
 		n.NotifyWhenUnfocused = true
 	}
+	if n.InAppDismissSeconds == nil && c.Notification.InAppDismissSeconds != nil {
+		n.InAppDismissSeconds = c.Notification.InAppDismissSeconds
+	}
 	return n
+}
+
+// GetInAppDismissSeconds returns how long subtle in-app other-chat notifications stay visible (in seconds).
+// Defaults to 5 seconds. A value <= 0 keeps them visible until dismissed with z / Alt+Z or leaving the chat.
+func (c *Config) GetInAppDismissSeconds() int {
+	if c == nil {
+		return 5
+	}
+	n := c.GetNotificationConfig()
+	if n.InAppDismissSeconds == nil {
+		return 5
+	}
+	if *n.InAppDismissSeconds <= 0 {
+		return 0
+	}
+	return *n.InAppDismissSeconds
 }
 
 // IsOnlyOnMention returns true if group chat notifications should only be triggered on mentions.

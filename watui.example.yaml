@@ -114,6 +114,7 @@
 #   sound_path: ""          # Custom audio file path (defaults to assets/default.mp3 next to binary/config)
 #   only_on_mention: true       # Group chats: notify only when mentioned/tagged (@you). Works irrespective of archive status (default: false)
 #   notify_when_unfocused: false # Notify (sound/banner) when watui TUI is open but terminal is not focused; silent while focused (requires enabled: true; uses DECSET 1004 + OS focus check)
+#   in_app_dismiss_seconds: 5    # Seconds before subtle in-app header notification for other chats auto-dismisses (default: 5; 0 = keep until dismissed with z / Alt+Z)
 
 # 10. Background Notification Daemon Settings
 # Options for running watui headlessly in the background (watui -d).

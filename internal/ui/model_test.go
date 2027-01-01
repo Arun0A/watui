@@ -7228,36 +7228,164 @@ func TestOtherChatNotificationInActiveChat(t *testing.T) {
 		t.Errorf("expected subtle notification in active chat header, got %q", header)
 	}
 
+	// Second message from Bob increments Bob's count; Carol adds (+1)
+	cur.Update(incomingMsg{
+		ID:         "BOB_2",
+		ChatID:     "bob@s.whatsapp.net",
+		ChatName:   "Bob",
+		Sender:     "bob@s.whatsapp.net",
+		SenderName: "Bob",
+		Timestamp:  time.Now(),
+		Type:       domain.MessageTypeText,
+		Body:       "ping",
+	})
+	headerBob2 := cur.renderChatView()[0]
+	if !strings.Contains(headerBob2, "Bob (2): ping") {
+		t.Errorf("expected grouped count for same chat, got %q", headerBob2)
+	}
+	cur.Update(incomingMsg{
+		ID:         "CAROL_1",
+		ChatID:     "carol@s.whatsapp.net",
+		ChatName:   "Carol",
+		Sender:     "carol@s.whatsapp.net",
+		SenderName: "Carol",
+		Timestamp:  time.Now(),
+		Type:       domain.MessageTypeText,
+		Body:       "lunch?",
+	})
+	headerMulti := cur.renderChatView()[0]
+	if !strings.Contains(headerMulti, "Carol: lunch?") || !strings.Contains(headerMulti, "(+1)") {
+		t.Errorf("expected latest chat + (+1) suffix for multiple senders, got %q", headerMulti)
+	}
+
 	// Stale seq does not clear newer notification
 	cur.Update(clearOtherChatNotifMsg{seq: cur.otherChatNotifSeq + 99})
-	if cur.otherChatNotifName == "" {
+	if len(cur.otherChatNotifs) == 0 {
 		t.Errorf("expected mismatched seq not to clear notification")
 	}
 
-	// Matching seq clears notification and restores JID
-	cur.Update(clearOtherChatNotifMsg{seq: cur.otherChatNotifSeq})
+	// Typing 'z' in compose mode does NOT dismiss notifications (still types)
+	cur.selectedMsgIdx = -1
+	cur.updateChat(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	if len(cur.otherChatNotifs) == 0 {
+		t.Errorf("expected bare 'z' in compose mode not to swallow typing / dismiss notification")
+	}
+
+	// Pressing Alt+Z in compose mode dismisses notifications
+	cur.updateChat(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}, Alt: true})
+	if len(cur.otherChatNotifs) != 0 {
+		t.Errorf("expected Alt+Z to dismiss all notifications")
+	}
 	headerAfter := cur.renderChatView()[0]
-	if strings.Contains(headerAfter, "hey are you free?") {
-		t.Errorf("expected notification cleared after timer message, got %q", headerAfter)
+	if strings.Contains(headerAfter, "lunch?") {
+		t.Errorf("expected notification cleared after Alt+Z, got %q", headerAfter)
 	}
 	if !strings.Contains(headerAfter, cur.activeChatID) {
 		t.Errorf("expected header to restore activeChatID %q, got %q", cur.activeChatID, headerAfter)
 	}
 
+	// Pressing 'z' in hover mode dismisses notifications
+	cur.Update(incomingMsg{
+		ID: "DAVE_1", ChatID: "dave@s.whatsapp.net", ChatName: "Dave",
+		Sender: "dave@s.whatsapp.net", SenderName: "Dave",
+		Timestamp: time.Now(), Type: domain.MessageTypeText, Body: "yo",
+	})
+	cur.activeMsgs = []domain.Message{{ID: "A1", ChatID: cur.activeChatID, Body: "hi", Timestamp: time.Now()}}
+	cur.selectedMsgIdx = 0
+	cur.updateChat(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	if len(cur.otherChatNotifs) != 0 {
+		t.Errorf("expected 'z' in hover mode to dismiss notifications")
+	}
+
+	// Per-entry expiry prunes Bob while keeping Carol
+	cur.mu.Lock()
+	cur.otherChatNotifs = []otherChatNotif{
+		{ChatID: "bob@s.whatsapp.net", Name: "Bob", Body: "old", Count: 1, ExpiresAt: time.Now().Add(-time.Second)},
+		{ChatID: "carol@s.whatsapp.net", Name: "Carol", Body: "fresh", Count: 1, ExpiresAt: time.Now().Add(5 * time.Second)},
+	}
+	cur.otherChatNotifSeq++
+	cur.mu.Unlock()
+	cur.Update(clearOtherChatNotifMsg{seq: cur.otherChatNotifSeq})
+	if len(cur.otherChatNotifs) != 1 || cur.otherChatNotifs[0].ChatID != "carol@s.whatsapp.net" {
+		t.Errorf("expected expired Bob pruned and Carol retained, got %+v", cur.otherChatNotifs)
+	}
+
+	// Persistent mode (in_app_dismiss_seconds: 0) schedules no auto-dismiss timer
+	zero := 0
+	pModel := NewModel(context.Background(), &mockAdapter{}, &config.Config{
+		Notifications: config.NotificationConfig{InAppDismissSeconds: &zero},
+	})
+	pModel.view = ViewChat
+	pModel.activeChatID = "alice@s.whatsapp.net"
+	pModel.handleIncomingMessage(domain.Message{
+		ID: "P1", ChatID: "eve@s.whatsapp.net", ChatName: "Eve",
+		Sender: "eve@s.whatsapp.net", SenderName: "Eve", Body: "stay", Timestamp: time.Now(),
+	})
+	if !pModel.otherChatNotifs[0].ExpiresAt.IsZero() {
+		t.Errorf("expected zero ExpiresAt when in_app_dismiss_seconds=0, got %v", pModel.otherChatNotifs[0].ExpiresAt)
+	}
+	if pModel.scheduleOtherChatNotifTick() != nil {
+		t.Errorf("expected nil tick cmd when notification is persistent")
+	}
+
 	// Edit / revoke / reaction / self messages should not trigger notification
-	cur.handleIncomingMessage(domain.Message{
+	pModel.mu.Lock()
+	pModel.clearOtherChatNotifLocked()
+	pModel.mu.Unlock()
+	pModel.handleIncomingMessage(domain.Message{
 		ID: "BOB_EDIT", ChatID: "bob@s.whatsapp.net", ChatName: "Bob",
 		Sender: "bob@s.whatsapp.net", SenderName: "Bob", IsEdit: true, Body: "edited", Timestamp: time.Now(),
 	})
-	cur.handleIncomingMessage(domain.Message{
+	pModel.handleIncomingMessage(domain.Message{
 		ID: "BOB_SELF", ChatID: "bob@s.whatsapp.net", ChatName: "Bob",
 		Sender: "me", IsFromMe: true, Body: "mine", Timestamp: time.Now(),
 	})
-	cur.handleIncomingMessage(domain.Message{
+	pModel.handleIncomingMessage(domain.Message{
 		ID: "BOB_REACT", ChatID: "bob@s.whatsapp.net", ChatName: "Bob",
 		Sender: "bob@s.whatsapp.net", Type: domain.MessageTypeReaction, Body: "👍", Timestamp: time.Now(),
 	})
-	if cur.otherChatNotifName != "" {
-		t.Errorf("expected edit/self/reaction not to trigger other-chat notification, got %q", cur.otherChatNotifName)
+	if len(pModel.otherChatNotifs) != 0 {
+		t.Errorf("expected edit/self/reaction not to trigger other-chat notification, got %+v", pModel.otherChatNotifs)
+	}
+}
+
+func TestSentMessageHoverHintsPersistWhenScrolledUp(t *testing.T) {
+	model := NewModel(context.Background(), &mockAdapter{})
+	model.width = 80
+	model.height = 24
+	model.view = ViewChat
+	model.activeChatID = "alice@s.whatsapp.net"
+	model.activeName = "Alice"
+	ts := time.Now()
+	for i := 0; i < 30; i++ {
+		model.activeMsgs = append(model.activeMsgs, domain.Message{
+			ID:        fmt.Sprintf("M%d", i),
+			ChatID:    model.activeChatID,
+			Sender:    "me",
+			IsFromMe:  true,
+			Timestamp: ts,
+			Type:      domain.MessageTypeText,
+			Body:      fmt.Sprintf("My sent message %d with link https://example.com", i),
+		})
+	}
+	model.selectedMsgIdx = 12
+	model.chatScrollOffset = 20
+	model.previewStatus = "Message 13/30"
+
+	lines := model.renderChatView()
+	if len(lines) > model.maxCanvasHeight() {
+		t.Fatalf("expected rendered lines (%d) <= maxCanvasHeight (%d)", len(lines), model.maxCanvasHeight())
+	}
+	joined := strings.Join(lines[len(lines)-3:], "\n")
+	for _, want := range []string{"[r] Reply", "[e] Edit", "[y] Copy", "[l] Link", "[i] Info", "[d/D] Del", "Message 13/30"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected %q to stay visible when hovering scrolled-up sent message, got:\n%s", want, joined)
+		}
+	}
+	cw := model.contentWidth()
+	for i, l := range lines {
+		if w := lipgloss.Width(l); w > cw {
+			t.Errorf("line %d exceeds contentWidth (%d > %d): %q", i, w, cw, l)
+		}
 	}
 }
