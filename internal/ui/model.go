@@ -1076,8 +1076,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		m.activeMsgs = append(newOlder, m.activeMsgs...)
+		if m.selectedMsgIdx >= 0 {
+			m.selectedMsgIdx += len(newOlder)
+			m.syncSelectedMediaIdx()
+		} else {
+			mediaIndices := m.getChatMediaIndices()
+			if m.selectedMediaIdx < 0 || m.selectedMediaIdx >= len(mediaIndices) {
+				m.selectedMediaIdx = len(mediaIndices) - 1
+			} else {
+				addedMedia := 0
+				for _, nm := range newOlder {
+					if nm.IsMedia() {
+						addedMedia++
+					}
+				}
+				m.selectedMediaIdx = min(len(mediaIndices)-1, m.selectedMediaIdx+addedMedia)
+			}
+		}
 		if !msg.AutoLoad {
-			m.previewStatus = fmt.Sprintf("Loaded %d older message(s)", len(newOlder))
+			if m.selectedMsgIdx >= 0 {
+				m.previewStatus = fmt.Sprintf("Loaded %d older · Message %d/%d", len(newOlder), m.selectedMsgIdx+1, len(m.activeMsgs))
+			} else {
+				m.previewStatus = fmt.Sprintf("Loaded %d older message(s)", len(newOlder))
+			}
 		}
 		m.mu.Lock()
 		if chat, exists := m.unreadChats[msg.ChatID]; exists {

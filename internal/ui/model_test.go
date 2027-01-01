@@ -7213,3 +7213,59 @@ func TestAltMCyclesMediaInHoverModeAndWraps(t *testing.T) {
 		t.Fatalf("expected 4th Alt+M wrap -> idx 4 (M4), got %d", model.selectedMsgIdx)
 	}
 }
+
+func TestHistoryLoadPreservesHoveredMessage(t *testing.T) {
+	adapter := &mockAdapter{historyMessages: make(map[string][]domain.Message)}
+	chatID := "hist@s.whatsapp.net"
+	baseTime := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+
+	// 15 messages total; start with latest 10 loaded in activeMsgs
+	for i := 1; i <= 15; i++ {
+		msgType := domain.MessageTypeText
+		body := fmt.Sprintf("Msg %d", i)
+		if i == 3 || i == 9 {
+			msgType = domain.MessageTypeImage
+			body = "[Image]"
+		}
+		adapter.historyMessages[chatID] = append(adapter.historyMessages[chatID], domain.Message{
+			ID:        fmt.Sprintf("H%d", i),
+			ChatID:    chatID,
+			Timestamp: baseTime.Add(time.Duration(i) * time.Minute),
+			Type:      msgType,
+			Body:      body,
+		})
+	}
+
+	persistTrue := true
+	cfg := &config.Config{PersistChatHistory: &persistTrue}
+	model := NewModel(context.Background(), adapter, cfg)
+	model.view = ViewChat
+	model.activeChatID = chatID
+	model.activeMsgs = append([]domain.Message(nil), adapter.historyMessages[chatID][5:]...) // H6..H15 (10 msgs)
+	model.selectedMsgIdx = 1                                                                 // H7 (2/10)
+	model.syncSelectedMediaIdx()
+
+	// Ctrl+U prepends H1..H5 (5 older msgs)
+	m, cmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	if cmd == nil {
+		t.Fatalf("expected fetchHistoryCmd on Ctrl+U")
+	}
+	m, _ = m.Update(cmd())
+	cur := m.(*Model)
+
+	if len(cur.activeMsgs) != 15 {
+		t.Fatalf("expected 15 messages, got %d", len(cur.activeMsgs))
+	}
+	if cur.selectedMsgIdx != 6 {
+		t.Fatalf("expected selectedMsgIdx to shift 1 -> 6 (7/15), got %d", cur.selectedMsgIdx)
+	}
+	if cur.activeMsgs[cur.selectedMsgIdx].ID != "H7" {
+		t.Fatalf("expected hovered message to remain H7, got %s", cur.activeMsgs[cur.selectedMsgIdx].ID)
+	}
+	if cur.selectedMediaIdx != 1 {
+		t.Fatalf("expected selectedMediaIdx to remain pointing at H9 (idx 1), got %d", cur.selectedMediaIdx)
+	}
+	if !strings.Contains(cur.previewStatus, "Message 7/15") {
+		t.Errorf("expected previewStatus to show updated count 'Message 7/15', got %q", cur.previewStatus)
+	}
+}
