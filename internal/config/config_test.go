@@ -1410,3 +1410,81 @@ notifications:
 		t.Errorf("Clone() shared mutable state: mute=%v ext=%v", cloned.Mute, cloned.Preview.Extensions)
 	}
 }
+
+func TestShowHintsConfig(t *testing.T) {
+	// 1. Default (nil / empty Config) -> hints enabled
+	var nilCfg *Config
+	if !nilCfg.IsHintsEnabled() {
+		t.Errorf("expected nil Config.IsHintsEnabled() true by default")
+	}
+	var emptyCfg Config
+	if !emptyCfg.IsHintsEnabled() {
+		t.Errorf("expected empty Config.IsHintsEnabled() true by default")
+	}
+
+	tmpDir := t.TempDir()
+
+	// 2. show_hints: false disables hints
+	falseFile := filepath.Join(tmpDir, "hints_false.yaml")
+	if err := os.WriteFile(falseFile, []byte("show_hints: false\n"), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfgFalse, err := Load(falseFile)
+	if err != nil {
+		t.Fatalf("Load err: %v", err)
+	}
+	if cfgFalse.IsHintsEnabled() {
+		t.Errorf("expected IsHintsEnabled() false for show_hints: false")
+	}
+
+	// 3. Kebab-case show-hints: false
+	kebabFile := filepath.Join(tmpDir, "hints_kebab.yaml")
+	if err := os.WriteFile(kebabFile, []byte("show-hints: false\n"), 0644); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	cfgKebab, err := Load(kebabFile)
+	if err != nil {
+		t.Fatalf("Load kebab err: %v", err)
+	}
+	if cfgKebab.IsHintsEnabled() {
+		t.Errorf("expected IsHintsEnabled() false for show-hints: false")
+	}
+
+	// 4. Aliases hints: false and disable_hints: true
+	aliasFile := filepath.Join(tmpDir, "hints_alias.yaml")
+	if err := os.WriteFile(aliasFile, []byte("hints: false\n"), 0644); err != nil {
+		t.Fatalf("write alias err: %v", err)
+	}
+	cfgAlias, err := Load(aliasFile)
+	if err != nil {
+		t.Fatalf("Load alias err: %v", err)
+	}
+	if cfgAlias.IsHintsEnabled() {
+		t.Errorf("expected IsHintsEnabled() false for hints: false")
+	}
+
+	disableFile := filepath.Join(tmpDir, "hints_disable.yaml")
+	if err := os.WriteFile(disableFile, []byte("disable_hints: true\n"), 0644); err != nil {
+		t.Fatalf("write disable err: %v", err)
+	}
+	cfgDisable, err := Load(disableFile)
+	if err != nil {
+		t.Fatalf("Load disable err: %v", err)
+	}
+	if cfgDisable.IsHintsEnabled() {
+		t.Errorf("expected IsHintsEnabled() false for disable_hints: true")
+	}
+
+	// 5. show_hints: true keeps hints enabled
+	trueFile := filepath.Join(tmpDir, "hints_true.yaml")
+	if err := os.WriteFile(trueFile, []byte("show_hints: true\n"), 0644); err != nil {
+		t.Fatalf("write true err: %v", err)
+	}
+	cfgTrue, err := Load(trueFile)
+	if err != nil {
+		t.Fatalf("Load true err: %v", err)
+	}
+	if !cfgTrue.IsHintsEnabled() {
+		t.Errorf("expected IsHintsEnabled() true for show_hints: true")
+	}
+}
