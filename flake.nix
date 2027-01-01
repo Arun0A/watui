@@ -12,7 +12,7 @@
         pkgs = import nixpkgs { inherit system; };
         watui = pkgs.buildGoModule rec {
           pname = "watui";
-          version = "0.4.0";
+          version = "1.0.0";
           src = ./.;
 
           subPackages = [ "cmd/watui" ];
