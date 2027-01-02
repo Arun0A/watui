@@ -106,6 +106,9 @@ type Adapter struct {
 	groupParticipantsMu sync.RWMutex
 	groupParticipants   map[string][]domain.Contact
 
+	groupModeMu sync.RWMutex
+	groupModes  map[string]types.AddressingMode
+
 	ephemeralMu        sync.RWMutex
 	ephemeralLoadMu    sync.Mutex
 	ephemeralTimers    map[string]uint32
@@ -698,7 +701,8 @@ func NewAdapter(ctx context.Context, cfg Config) (*Adapter, error) {
 	if localDB != nil {
 		_, _ = localDB.Exec(`CREATE TABLE IF NOT EXISTS watui_groups (
 			jid TEXT PRIMARY KEY,
-			name TEXT
+			name TEXT,
+			addressing_mode TEXT
 		);
 		CREATE TABLE IF NOT EXISTS watui_chat_ephemeral (
 			chat_id TEXT PRIMARY KEY,
@@ -766,6 +770,7 @@ func NewAdapter(ctx context.Context, cfg Config) (*Adapter, error) {
 			PRIMARY KEY (message_id, user_jid, receipt_type)
 		);
 		CREATE INDEX IF NOT EXISTS idx_watui_receipts_msg ON watui_message_receipts(message_id);`)
+		_, _ = localDB.Exec("ALTER TABLE watui_groups ADD COLUMN addressing_mode TEXT;")
 		_, _ = localDB.Exec("ALTER TABLE watui_unread_messages ADD COLUMN chat_name TEXT;")
 		_, _ = localDB.Exec("ALTER TABLE watui_unread_messages ADD COLUMN raw_message BLOB;")
 		_, _ = localDB.Exec("ALTER TABLE watui_unread_messages ADD COLUMN quoted_id TEXT;")
@@ -903,6 +908,12 @@ func (a *Adapter) setStatus(status domain.ConnectionStatus) {
 	for _, h := range handlers {
 		h(status)
 	}
+}
+
+func (a *Adapter) getStatus() domain.ConnectionStatus {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.currentStatus
 }
 
 // Connect starts the WebSocket and completes authentication or QR pairing.
@@ -1148,7 +1159,7 @@ func NormalizeJID(chatID string) (types.JID, error) {
 
 // ResolveLIDToPhone maps an internal WhatsApp LID to a phone number using SQLite/in-memory cache.
 func (a *Adapter) ResolveLIDToPhone(lidUser string) string {
-	if a.localDB == nil || lidUser == "" {
+	if lidUser == "" {
 		return ""
 	}
 	if idx := strings.Index(lidUser, ":"); idx != -1 {
@@ -1164,9 +1175,221 @@ func (a *Adapter) ResolveLIDToPhone(lidUser string) string {
 	return pn
 }
 
+func stripJIDDevice(user string) string {
+	if idx := strings.Index(user, ":"); idx != -1 {
+		return user[:idx]
+	}
+	return user
+}
+
+func (a *Adapter) recordLIDMapping(lidUser, pnUser string) {
+	lidUser = stripJIDDevice(strings.TrimSpace(lidUser))
+	pnUser = stripJIDDevice(strings.TrimSpace(pnUser))
+	if lidUser == "" || pnUser == "" {
+		return
+	}
+	a.lidMapMu.Lock()
+	if a.lidMapCache == nil {
+		a.lidMapCache = make(map[string]string)
+	}
+	if a.phoneToLIDCache == nil {
+		a.phoneToLIDCache = make(map[string]string)
+	}
+	a.lidMapCache[lidUser] = pnUser
+	a.phoneToLIDCache[pnUser] = lidUser
+	a.lidMapMu.Unlock()
+}
+
+func (a *Adapter) recordGroupAddressingMode(groupJID string, mode types.AddressingMode) {
+	if groupJID == "" || mode == "" {
+		return
+	}
+	parsed, err := NormalizeJID(groupJID)
+	if err != nil {
+		return
+	}
+	nonAD := parsed.ToNonAD()
+	if nonAD.Server != types.GroupServer {
+		return
+	}
+	clean := nonAD.String()
+	a.groupModeMu.Lock()
+	if a.groupModes == nil {
+		a.groupModes = make(map[string]types.AddressingMode)
+	}
+	if prev, ok := a.groupModes[clean]; ok && prev == mode {
+		a.groupModeMu.Unlock()
+		return
+	}
+	a.groupModes[clean] = mode
+	a.groupModeMu.Unlock()
+
+	if a.localDB != nil {
+		_, _ = a.localDB.Exec(`INSERT INTO watui_groups (jid, addressing_mode) VALUES (?, ?)
+			ON CONFLICT(jid) DO UPDATE SET addressing_mode = excluded.addressing_mode`, clean, string(mode))
+	}
+}
+
+// cacheGroupMetadataMemory updates in-memory LID/PN and addressing-mode caches without touching SQLite.
+func (a *Adapter) cacheGroupMetadataMemory(info *types.GroupInfo) types.AddressingMode {
+	if info == nil {
+		return ""
+	}
+	mode := info.AddressingMode
+	for _, p := range info.Participants {
+		lidUser := ""
+		pnUser := ""
+		if p.LID.Server == types.HiddenUserServer {
+			lidUser = p.LID.User
+		} else if p.JID.Server == types.HiddenUserServer {
+			lidUser = p.JID.User
+		}
+		if p.PhoneNumber.Server == types.DefaultUserServer {
+			pnUser = p.PhoneNumber.User
+		} else if p.JID.Server == types.DefaultUserServer {
+			pnUser = p.JID.User
+		}
+		if lidUser != "" && pnUser != "" {
+			a.recordLIDMapping(lidUser, pnUser)
+		}
+		if mode == "" {
+			if p.JID.Server == types.HiddenUserServer {
+				mode = types.AddressingModeLID
+			} else if p.JID.Server == types.DefaultUserServer {
+				mode = types.AddressingModePN
+			}
+		}
+	}
+	if mode != "" && info.JID.Server == types.GroupServer {
+		clean := info.JID.ToNonAD().String()
+		a.groupModeMu.Lock()
+		if a.groupModes == nil {
+			a.groupModes = make(map[string]types.AddressingMode)
+		}
+		a.groupModes[clean] = mode
+		a.groupModeMu.Unlock()
+	}
+	return mode
+}
+
+func (a *Adapter) cacheGroupMetadata(info *types.GroupInfo) types.AddressingMode {
+	mode := a.cacheGroupMetadataMemory(info)
+	if mode != "" && info != nil && info.JID.Server == types.GroupServer {
+		clean := info.JID.ToNonAD().String()
+		if a.localDB != nil {
+			_, _ = a.localDB.Exec(`INSERT INTO watui_groups (jid, addressing_mode) VALUES (?, ?)
+				ON CONFLICT(jid) DO UPDATE SET addressing_mode = excluded.addressing_mode`, clean, string(mode))
+		}
+	}
+	return mode
+}
+
+func (a *Adapter) getGroupAddressingMode(ctx context.Context, groupJID string) types.AddressingMode {
+	if groupJID == "" {
+		return ""
+	}
+	parsed, err := NormalizeJID(groupJID)
+	if err != nil {
+		return ""
+	}
+	nonAD := parsed.ToNonAD()
+	if nonAD.Server != types.GroupServer {
+		return ""
+	}
+	clean := nonAD.String()
+
+	a.groupModeMu.RLock()
+	if a.groupModes != nil {
+		if mode, ok := a.groupModes[clean]; ok && mode != "" {
+			a.groupModeMu.RUnlock()
+			return mode
+		}
+	}
+	a.groupModeMu.RUnlock()
+
+	if a.localDB != nil {
+		var modeStr sql.NullString
+		if err := a.localDB.QueryRow("SELECT COALESCE(addressing_mode, '') FROM watui_groups WHERE jid = ?", clean).Scan(&modeStr); err == nil && modeStr.String != "" {
+			mode := types.AddressingMode(modeStr.String)
+			a.groupModeMu.Lock()
+			if a.groupModes == nil {
+				a.groupModes = make(map[string]types.AddressingMode)
+			}
+			a.groupModes[clean] = mode
+			a.groupModeMu.Unlock()
+			return mode
+		}
+	}
+
+	if a.client != nil {
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		info, err := a.client.GetGroupInfo(reqCtx, nonAD)
+		cancel()
+		if err == nil && info != nil {
+			return a.cacheGroupMetadata(info)
+		}
+	}
+	return ""
+}
+
+func (a *Adapter) resolveGroupParticipantJID(ctx context.Context, groupJID string, senderStr string) string {
+	senderStr = strings.TrimSpace(senderStr)
+	if senderStr == "" {
+		return ""
+	}
+	parsed, err := types.ParseJID(senderStr)
+	if err != nil {
+		return senderStr
+	}
+	nonAD := parsed.ToNonAD()
+	if groupJID == "" || !strings.Contains(groupJID, "@g.us") {
+		return nonAD.String()
+	}
+
+	mode := a.getGroupAddressingMode(ctx, groupJID)
+	switch mode {
+	case types.AddressingModeLID:
+		if nonAD.Server == types.DefaultUserServer {
+			lid := a.ResolvePhoneToLID(nonAD.User)
+			if lid == "" && a.client != nil && a.client.Store != nil && a.client.Store.LIDs != nil {
+				if lidJID, err := a.client.Store.LIDs.GetLIDForPN(ctx, nonAD); err == nil && !lidJID.IsEmpty() {
+					lid = lidJID.User
+				}
+			}
+			if lid == "" && a.client != nil {
+				if parsedGroup, err := NormalizeJID(groupJID); err == nil {
+					reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+					info, err := a.client.GetGroupInfo(reqCtx, parsedGroup.ToNonAD())
+					cancel()
+					if err == nil && info != nil {
+						a.cacheGroupMetadata(info)
+						lid = a.ResolvePhoneToLID(nonAD.User)
+					}
+				}
+			}
+			if lid != "" {
+				return types.NewJID(lid, types.HiddenUserServer).String()
+			}
+		}
+	case types.AddressingModePN:
+		if nonAD.Server == types.HiddenUserServer {
+			pn := a.ResolveLIDToPhone(nonAD.User)
+			if pn == "" && a.client != nil && a.client.Store != nil && a.client.Store.LIDs != nil {
+				if pnJID, err := a.client.Store.LIDs.GetPNForLID(ctx, nonAD); err == nil && !pnJID.IsEmpty() {
+					pn = pnJID.User
+				}
+			}
+			if pn != "" {
+				return types.NewJID(pn, types.DefaultUserServer).String()
+			}
+		}
+	}
+	return nonAD.String()
+}
+
 // ResolvePhoneToLID maps a phone number user to its internal WhatsApp LID using SQLite/in-memory cache.
 func (a *Adapter) ResolvePhoneToLID(phoneUser string) string {
-	if a.localDB == nil || phoneUser == "" {
+	if phoneUser == "" {
 		return ""
 	}
 	if idx := strings.Index(phoneUser, ":"); idx != -1 {
@@ -2012,7 +2235,11 @@ func (a *Adapter) DeleteMessage(ctx context.Context, chatID string, messageID st
 
 		var senderJID types.JID
 		if len(sender) > 0 && sender[0] != "" {
-			sJID, err := NormalizeJID(sender[0])
+			resolvedSender := sender[0]
+			if chatJID.Server == types.GroupServer {
+				resolvedSender = a.resolveGroupParticipantJID(ctx, chatJID.String(), resolvedSender)
+			}
+			sJID, err := NormalizeJID(resolvedSender)
 			if err == nil {
 				senderJID = sJID
 			}
@@ -2132,7 +2359,11 @@ func (a *Adapter) ReactMessage(ctx context.Context, chatID string, messageID str
 
 	var senderJID types.JID
 	if len(sender) > 0 && sender[0] != "" && sender[0] != "You" {
-		sJID, err := NormalizeJID(sender[0])
+		resolvedSender := sender[0]
+		if chatJID.Server == types.GroupServer {
+			resolvedSender = a.resolveGroupParticipantJID(ctx, chatJID.String(), resolvedSender)
+		}
+		sJID, err := NormalizeJID(resolvedSender)
 		if err == nil {
 			senderJID = sJID
 		}
@@ -2221,11 +2452,15 @@ func (a *Adapter) sendMessageWithRetry(ctx context.Context, to types.JID, msg *w
 		reqExtra.Timeout = 15 * time.Second
 	}
 
-	// If client is not currently connected, wait briefly for connection or auto-reconnect
-	if !a.client.IsConnected() {
-		if !a.client.WaitForConnection(4 * time.Second) {
+	// If client is not currently connected & logged in, wait briefly for connection or auto-reconnect
+	if !a.client.IsConnected() || !a.client.IsLoggedIn() {
+		waitDur := 4 * time.Second
+		if a.getStatus() == domain.StatusConnecting {
+			waitDur = 8 * time.Second
+		}
+		if !a.client.WaitForConnection(waitDur) {
 			a.ResetConnection()
-			if !a.client.WaitForConnection(4 * time.Second) {
+			if !a.client.WaitForConnection(5 * time.Second) {
 				return whatsmeow.SendResponse{}, errors.New("connection lost: reconnecting to WhatsApp, please retry in a moment")
 			}
 		}
@@ -2268,7 +2503,62 @@ func parseQuotedArgs(quotedMsg ...string) (quotedID, quotedBody, quotedSender, q
 	return quotedID, quotedBody, quotedSender, quotedRemoteJID
 }
 
-func (a *Adapter) buildOutgoingContextInfo(quotedID, quotedBody, quotedSender, quotedRemoteJID string, mentionedJIDs []string) *waE2E.ContextInfo {
+func stripContextInfo(m *waE2E.Message) {
+	if m == nil {
+		return
+	}
+	switch {
+	case m.ExtendedTextMessage != nil:
+		m.ExtendedTextMessage.ContextInfo = nil
+	case m.ImageMessage != nil:
+		m.ImageMessage.ContextInfo = nil
+	case m.VideoMessage != nil:
+		m.VideoMessage.ContextInfo = nil
+	case m.AudioMessage != nil:
+		m.AudioMessage.ContextInfo = nil
+	case m.DocumentMessage != nil:
+		m.DocumentMessage.ContextInfo = nil
+	case m.StickerMessage != nil:
+		m.StickerMessage.ContextInfo = nil
+	}
+}
+
+func (a *Adapter) loadQuotedRawMessage(quotedID string) *waE2E.Message {
+	if quotedID == "" {
+		return nil
+	}
+	raw := a.getCachedMediaMessage(quotedID)
+	if raw == nil && a.localDB != nil {
+		var rawBytes []byte
+		if err := a.localDB.QueryRow("SELECT raw_message FROM watui_messages WHERE id = ? AND raw_message IS NOT NULL", quotedID).Scan(&rawBytes); err != nil || len(rawBytes) == 0 {
+			_ = a.localDB.QueryRow("SELECT raw_message FROM watui_unread_messages WHERE id = ? AND raw_message IS NOT NULL", quotedID).Scan(&rawBytes)
+		}
+		if len(rawBytes) == 0 {
+			_ = a.localDB.QueryRow("SELECT raw_message FROM watui_media_cache WHERE id = ?", quotedID).Scan(&rawBytes)
+		}
+		if len(rawBytes) > 0 {
+			var parsed waE2E.Message
+			if err := proto.Unmarshal(rawBytes, &parsed); err == nil {
+				raw = &parsed
+			}
+		}
+	}
+	if raw == nil {
+		return nil
+	}
+	unwrapped := unwrapMessage(raw)
+	if unwrapped == nil {
+		return nil
+	}
+	cloned, ok := proto.Clone(unwrapped).(*waE2E.Message)
+	if !ok || cloned == nil {
+		return nil
+	}
+	stripContextInfo(cloned)
+	return cloned
+}
+
+func (a *Adapter) buildOutgoingContextInfo(ctx context.Context, chatID, quotedID, quotedBody, quotedSender, quotedRemoteJID string, mentionedJIDs []string) *waE2E.ContextInfo {
 	if quotedID == "" && len(mentionedJIDs) == 0 {
 		return nil
 	}
@@ -2287,11 +2577,13 @@ func (a *Adapter) buildOutgoingContextInfo(quotedID, quotedBody, quotedSender, q
 		}
 
 		ctxInfo.StanzaID = proto.String(quotedID)
+		targetGroupJID := quotedRemoteJID
+		if targetGroupJID == "" && strings.Contains(chatID, "@g.us") {
+			targetGroupJID = chatID
+		}
 		if quotedSender != "" {
-			if parsed, err := types.ParseJID(quotedSender); err == nil {
-				quotedSender = parsed.ToNonAD().String()
-			}
-			ctxInfo.Participant = proto.String(quotedSender)
+			resolvedParticipant := a.resolveGroupParticipantJID(ctx, targetGroupJID, quotedSender)
+			ctxInfo.Participant = proto.String(resolvedParticipant)
 		}
 		if quotedRemoteJID != "" {
 			if parsed, err := NormalizeJID(quotedRemoteJID); err == nil {
@@ -2299,7 +2591,9 @@ func (a *Adapter) buildOutgoingContextInfo(quotedID, quotedBody, quotedSender, q
 			}
 			ctxInfo.RemoteJID = proto.String(quotedRemoteJID)
 		}
-		if quotedBody != "" {
+		if rawQuoted := a.loadQuotedRawMessage(quotedID); rawQuoted != nil {
+			ctxInfo.QuotedMessage = rawQuoted
+		} else if quotedBody != "" {
 			ctxInfo.QuotedMessage = &waE2E.Message{
 				Conversation: proto.String(quotedBody),
 			}
@@ -2390,7 +2684,7 @@ func (a *Adapter) SendTextMessage(ctx context.Context, chatID string, text strin
 	}
 
 	var msg *waE2E.Message
-	if ctxInfo := a.buildOutgoingContextInfo(quotedID, quotedBody, quotedSender, quotedRemoteJID, mentionedJIDs); ctxInfo != nil {
+	if ctxInfo := a.buildOutgoingContextInfo(ctx, recipientJID.String(), quotedID, quotedBody, quotedSender, quotedRemoteJID, mentionedJIDs); ctxInfo != nil {
 		msg = &waE2E.Message{
 			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 				Text:        proto.String(wireText),
@@ -2695,7 +2989,7 @@ func (a *Adapter) SendFileMessage(ctx context.Context, chatID string, filePath s
 		}
 	}
 
-	ctxInfo := a.buildOutgoingContextInfo(quotedID, quotedBody, quotedSender, quotedRemoteJID, mentionedJIDs)
+	ctxInfo := a.buildOutgoingContextInfo(ctx, recipientJID.String(), quotedID, quotedBody, quotedSender, quotedRemoteJID, mentionedJIDs)
 
 	var waMsg *waE2E.Message
 	var label string
@@ -2959,7 +3253,10 @@ func (a *Adapter) saveLocalGroups(groups []*types.GroupInfo) {
 	if err != nil {
 		return
 	}
-	stmt, err := tx.Prepare("INSERT OR REPLACE INTO watui_groups (jid, name) VALUES (?, ?)")
+	stmt, err := tx.Prepare(`INSERT INTO watui_groups (jid, name, addressing_mode) VALUES (?, ?, ?)
+		ON CONFLICT(jid) DO UPDATE SET
+			name = CASE WHEN excluded.name != '' THEN excluded.name ELSE watui_groups.name END,
+			addressing_mode = CASE WHEN excluded.addressing_mode != '' THEN excluded.addressing_mode ELSE watui_groups.addressing_mode END`)
 	if err != nil {
 		_ = tx.Rollback()
 		return
@@ -2967,11 +3264,12 @@ func (a *Adapter) saveLocalGroups(groups []*types.GroupInfo) {
 	defer func() { _ = stmt.Close() }()
 
 	for _, g := range groups {
+		mode := a.cacheGroupMetadataMemory(g)
 		name := strings.TrimSpace(g.Name)
-		if name == "" {
+		if name == "" && mode == "" {
 			continue
 		}
-		_, _ = stmt.Exec(g.JID.ToNonAD().String(), name)
+		_, _ = stmt.Exec(g.JID.ToNonAD().String(), name, string(mode))
 	}
 	_ = tx.Commit()
 }
@@ -3002,8 +3300,14 @@ func (a *Adapter) ensureLIDMap() {
 	}
 	defer func() { _ = rows.Close() }()
 
-	lidToPhone := make(map[string]string)
-	phoneToLID := make(map[string]string)
+	lidToPhone := make(map[string]string, len(a.lidMapCache))
+	for k, v := range a.lidMapCache {
+		lidToPhone[k] = v
+	}
+	phoneToLID := make(map[string]string, len(a.phoneToLIDCache))
+	for k, v := range a.phoneToLIDCache {
+		phoneToLID[k] = v
+	}
 	for rows.Next() {
 		var lid, pn string
 		if err := rows.Scan(&lid, &pn); err == nil && lid != "" && pn != "" {
@@ -3183,10 +3487,21 @@ func (a *Adapter) EnsureGroupNames(ctx context.Context, jids []string) {
 			reqCtx, cancel := context.WithTimeout(a.ctx, 3*time.Second)
 			info, err := a.client.GetGroupInfo(reqCtx, parsedJID.ToNonAD())
 			cancel()
-			if err == nil && info != nil && info.Name != "" {
-				name := strings.TrimSpace(info.Name)
-				_, _ = a.localDB.Exec("INSERT OR REPLACE INTO watui_groups (jid, name) VALUES (?, ?)", parsedJID.ToNonAD().String(), name)
-				updated = true
+			if err == nil && info != nil {
+				mode := a.cacheGroupMetadataMemory(info)
+				if info.Name != "" {
+					name := strings.TrimSpace(info.Name)
+					_, _ = a.localDB.Exec(`INSERT INTO watui_groups (jid, name, addressing_mode) VALUES (?, ?, ?)
+						ON CONFLICT(jid) DO UPDATE SET
+							name = excluded.name,
+							addressing_mode = CASE WHEN excluded.addressing_mode != '' THEN excluded.addressing_mode ELSE watui_groups.addressing_mode END`,
+						parsedJID.ToNonAD().String(), name, string(mode))
+					updated = true
+				} else if mode != "" {
+					_, _ = a.localDB.Exec(`INSERT INTO watui_groups (jid, addressing_mode) VALUES (?, ?)
+						ON CONFLICT(jid) DO UPDATE SET addressing_mode = excluded.addressing_mode`,
+						parsedJID.ToNonAD().String(), string(mode))
+				}
 			}
 		}
 		if updated {
@@ -3222,6 +3537,7 @@ func (a *Adapter) GetGroupParticipants(ctx context.Context, groupJID string) ([]
 		info, err := a.client.GetGroupInfo(reqCtx, parsedJID.ToNonAD())
 		cancel()
 		if err == nil && info != nil {
+			a.cacheGroupMetadata(info)
 			for _, p := range info.Participants {
 				pNonAD := p.JID.ToNonAD()
 				name := a.resolveParticipantName(pNonAD.String(), p.DisplayName)
@@ -4821,7 +5137,8 @@ func (a *Adapter) handleEvent(rawEvt interface{}) {
 		if evt.Name != nil && evt.Name.Name != "" {
 			name := strings.TrimSpace(evt.Name.Name)
 			if a.localDB != nil {
-				_, _ = a.localDB.Exec("INSERT OR REPLACE INTO watui_groups (jid, name) VALUES (?, ?)", evt.JID.ToNonAD().String(), name)
+				_, _ = a.localDB.Exec(`INSERT INTO watui_groups (jid, name) VALUES (?, ?)
+					ON CONFLICT(jid) DO UPDATE SET name = excluded.name`, evt.JID.ToNonAD().String(), name)
 			}
 			go a.refreshContactsCache(a.ctx)
 		}
@@ -4829,7 +5146,8 @@ func (a *Adapter) handleEvent(rawEvt interface{}) {
 	case *events.JoinedGroup:
 		name := strings.TrimSpace(evt.GroupName.Name)
 		if name != "" && a.localDB != nil {
-			_, _ = a.localDB.Exec("INSERT OR REPLACE INTO watui_groups (jid, name) VALUES (?, ?)", evt.JID.ToNonAD().String(), name)
+			_, _ = a.localDB.Exec(`INSERT INTO watui_groups (jid, name) VALUES (?, ?)
+				ON CONFLICT(jid) DO UPDATE SET name = excluded.name`, evt.JID.ToNonAD().String(), name)
 		}
 		go a.refreshContactsCache(a.ctx)
 	}
@@ -5187,7 +5505,25 @@ func (a *Adapter) extractDomainMessage(evt *events.Message) (domain.Message, boo
 		}
 	}
 
-	senderJID := evt.Info.Sender.ToNonAD()
+	rawSenderJID := evt.Info.Sender.ToNonAD()
+	if rawSenderJID.Server == types.HiddenUserServer && evt.Info.SenderAlt.Server == types.DefaultUserServer {
+		a.recordLIDMapping(rawSenderJID.User, evt.Info.SenderAlt.User)
+	}
+	if evt.Info.IsGroup {
+		mode := evt.Info.AddressingMode
+		if mode == "" {
+			if rawSenderJID.Server == types.HiddenUserServer {
+				mode = types.AddressingModeLID
+			} else if rawSenderJID.Server == types.DefaultUserServer {
+				mode = types.AddressingModePN
+			}
+		}
+		if mode != "" {
+			a.recordGroupAddressingMode(chatJID.String(), mode)
+		}
+	}
+
+	senderJID := rawSenderJID
 	if senderJID.Server == "lid" {
 		if pn := a.ResolveLIDToPhone(senderJID.User); pn != "" {
 			senderJID = types.NewJID(pn, types.DefaultUserServer)
@@ -5316,6 +5652,13 @@ func (a *Adapter) extractWebMessage(chatID string, webMsg *waWeb.WebMessageInfo)
 	senderJID, err := types.ParseJID(sender)
 	if err == nil {
 		senderJID = senderJID.ToNonAD()
+		if chatJID.Server == types.GroupServer {
+			if senderJID.Server == types.HiddenUserServer {
+				a.recordGroupAddressingMode(chatJID.String(), types.AddressingModeLID)
+			} else if senderJID.Server == types.DefaultUserServer {
+				a.recordGroupAddressingMode(chatJID.String(), types.AddressingModePN)
+			}
+		}
 		if senderJID.Server == "lid" {
 			if pn := a.ResolveLIDToPhone(senderJID.User); pn != "" {
 				sender = types.NewJID(pn, types.DefaultUserServer).String()

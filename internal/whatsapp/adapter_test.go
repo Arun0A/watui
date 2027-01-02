@@ -2335,8 +2335,8 @@ func TestPrivateReplyContextInfoAndPersistence(t *testing.T) {
 	_, err = localDB.Exec(`
 		CREATE TABLE IF NOT EXISTS watui_groups (
 			jid TEXT PRIMARY KEY,
-			name TEXT NOT NULL,
-			updated_at INTEGER NOT NULL
+			name TEXT,
+			addressing_mode TEXT
 		);
 		CREATE TABLE IF NOT EXISTS watui_messages (
 			id TEXT PRIMARY KEY,
@@ -2396,13 +2396,13 @@ func TestPrivateReplyContextInfoAndPersistence(t *testing.T) {
 	senderJID := "15551234567:2@s.whatsapp.net"
 	dmJID := types.NewJID("15551234567", types.DefaultUserServer)
 
-	_, err = localDB.Exec(`INSERT INTO watui_groups (jid, name, updated_at) VALUES (?, ?, ?)`, groupJID, "Design Team", time.Now().Unix())
+	_, err = localDB.Exec(`INSERT INTO watui_groups (jid, name) VALUES (?, ?)`, groupJID, "Design Team")
 	if err != nil {
 		t.Fatalf("failed to seed watui_groups: %v", err)
 	}
 
 	// 1. Outgoing ContextInfo includes RemoteJID + cleaned Participant for private reply
-	ctxInfo := adapter.buildOutgoingContextInfo("GRP_MSG_1", "Meet at 5?", senderJID, groupJID, nil)
+	ctxInfo := adapter.buildOutgoingContextInfo(context.Background(), dmJID.String(), "GRP_MSG_1", "Meet at 5?", senderJID, groupJID, nil)
 	if ctxInfo == nil {
 		t.Fatalf("expected non-nil ContextInfo")
 	}
@@ -2459,5 +2459,87 @@ func TestPrivateReplyContextInfoAndPersistence(t *testing.T) {
 	}
 	if unreads[0].QuotedChatID != groupJID || unreads[0].QuotedChatName != "Design Team" {
 		t.Errorf("unread round-trip lost quoted group info: %+v", unreads[0])
+	}
+
+	// 4. LID-addressed group converts PN Sender -> @lid Participant and clones cached QuotedMessage
+	lidGroupJID := types.NewJID("120363000999888777", types.GroupServer)
+	bobLID := types.NewJID("202808741634244", types.HiddenUserServer)
+	bobPN := types.NewJID("919876543210", types.DefaultUserServer)
+	origGrpMsg := &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text:        proto.String("Are we shipping today?"),
+			ContextInfo: &waE2E.ContextInfo{StanzaID: proto.String("EARLIER_ID")},
+		},
+	}
+	extracted, ok := adapter.extractDomainMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:           lidGroupJID,
+				Sender:         bobLID,
+				SenderAlt:      bobPN,
+				IsGroup:        true,
+				AddressingMode: types.AddressingModeLID,
+			},
+			ID:        "LID_GRP_MSG_1",
+			Timestamp: ts,
+			PushName:  "Bob",
+		},
+		Message: origGrpMsg,
+	})
+	if !ok {
+		t.Fatalf("expected LID group message extracted cleanly")
+	}
+	adapter.saveHistoryMessage(extracted, origGrpMsg)
+
+	privCtx := adapter.buildOutgoingContextInfo(context.Background(), bobPN.String(), extracted.ID, extracted.Body, extracted.Sender, lidGroupJID.String(), nil)
+	if privCtx == nil {
+		t.Fatalf("expected non-nil ContextInfo for LID private reply")
+	}
+	if privCtx.GetParticipant() != bobLID.String() {
+		t.Errorf("expected LID Participant %q for LID-addressed group, got %q", bobLID.String(), privCtx.GetParticipant())
+	}
+	if privCtx.GetRemoteJID() != lidGroupJID.String() {
+		t.Errorf("expected RemoteJID %q, got %q", lidGroupJID.String(), privCtx.GetRemoteJID())
+	}
+	if privCtx.QuotedMessage == nil || privCtx.QuotedMessage.ExtendedTextMessage == nil || privCtx.QuotedMessage.ExtendedTextMessage.GetText() != "Are we shipping today?" {
+		t.Errorf("expected cloned raw QuotedMessage preserved, got %+v", privCtx.QuotedMessage)
+	}
+	if privCtx.QuotedMessage.ExtendedTextMessage.ContextInfo != nil {
+		t.Errorf("expected nested ContextInfo stripped from cloned QuotedMessage")
+	}
+
+	// 5. saveLocalGroups on a file-backed SQLite pool with busy_timeout must not self-deadlock
+	dbPath := filepath.Join(t.TempDir(), "groups.db")
+	fileDB, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatalf("failed to open file sqlite: %v", err)
+	}
+	defer func() { _ = fileDB.Close() }()
+	fileDB.SetMaxOpenConns(10)
+	_, _ = fileDB.Exec(`PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;
+		CREATE TABLE watui_groups (jid TEXT PRIMARY KEY, name TEXT, addressing_mode TEXT);`)
+
+	poolAdapter := &Adapter{localDB: fileDB}
+	done := make(chan struct{})
+	go func() {
+		poolAdapter.saveLocalGroups([]*types.GroupInfo{
+			{
+				JID:            lidGroupJID,
+				GroupName:      types.GroupName{Name: "Design Team"},
+				AddressingMode: types.AddressingModeLID,
+				Participants: []types.GroupParticipant{
+					{JID: bobLID, LID: bobLID, PhoneNumber: bobPN},
+				},
+			},
+		})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("saveLocalGroups deadlocked on pooled SQLite connection")
+	}
+	if mode := poolAdapter.getGroupAddressingMode(context.Background(), lidGroupJID.String()); mode != types.AddressingModeLID {
+		t.Errorf("expected saved addressing_mode %q, got %q", types.AddressingModeLID, mode)
 	}
 }
